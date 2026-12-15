@@ -1,0 +1,49 @@
+# PyInstaller spec, shared by Windows, Linux and macOS:  pyinstaller packaging/stalker-unpacker.spec
+# Output: dist/StalkerUltimateUnpacker/ (folder with the executable), on macOS also dist/S.T.A.L.K.E.R. Ultimate Unpacker.app
+import os
+import re
+import sys
+
+ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
+VERSION = re.search(r'APP_VERSION\s*=\s*"([^"]+)"', open(os.path.join(ROOT, "suu", "__init__.py"), encoding="utf-8").read()).group(1)
+NAME = "StalkerUltimateUnpacker"
+ICON = {"win32": "packaging/windows/app.ico", "darwin": "packaging/macos/app.icns"}.get(sys.platform)
+
+a = Analysis(
+    [os.path.join(ROOT, "main.py")],
+    pathex=[ROOT],
+    datas=[(os.path.join(ROOT, "suu", "locales"), "suu/locales"),
+           (os.path.join(ROOT, "resources", "icons", "app.png"), "resources/icons")],
+    hiddenimports=["PyQt6.Qsci", "PyQt6.QtOpenGL", "PyQt6.QtOpenGLWidgets", "PyQt6.QtMultimedia", "lzallright", "py7zr", "rarfile"],
+    excludes=["tkinter", "matplotlib", "scipy", "pandas", "PIL", "IPython", "pytest",
+              "PyQt6.QtWebEngineCore", "PyQt6.QtWebEngineWidgets", "PyQt6.QtQml", "PyQt6.QtQuick", "PyQt6.QtQuick3D",
+              "PyQt6.QtBluetooth", "PyQt6.QtNfc", "PyQt6.QtSensors", "PyQt6.QtSerialPort", "PyQt6.QtPositioning",
+              "PyQt6.QtPdf", "PyQt6.QtDesigner", "PyQt6.QtHelp", "PyQt6.QtSql", "PyQt6.QtTest", "PyQt6.QtCharts"],
+    noarchive=False,
+)
+pyz = PYZ(a.pure)
+exe = EXE(
+    pyz, a.scripts, [],
+    exclude_binaries=True,
+    name=NAME,
+    console=False,
+    icon=os.path.join(ROOT, ICON) if ICON else None,
+    upx=False,
+)
+coll = COLLECT(exe, a.binaries, a.datas, name=NAME, upx=False)
+
+if sys.platform == "darwin":
+    app = BUNDLE(
+        coll,
+        name="S.T.A.L.K.E.R. Ultimate Unpacker.app",
+        icon=os.path.join(ROOT, ICON),
+        bundle_identifier="com.shibisty.stalkerultimateunpacker",
+        version=VERSION,
+        info_plist={
+            "CFBundleDisplayName": "S.T.A.L.K.E.R. Ultimate Unpacker",
+            "CFBundleShortVersionString": VERSION,
+            "NSHighResolutionCapable": True,
+            "LSMinimumSystemVersion": "11.0",
+            "LSApplicationCategoryType": "public.app-category.developer-tools",
+        },
+    )

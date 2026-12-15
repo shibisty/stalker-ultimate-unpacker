@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# окружения
+venv/
+.venv/
+env/
+
+# IDE
+.idea/
+.vscode/
+*.code-workspace
+
+# ОС
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# сборка (scripts/build-*)
+.venv-build/
+dist-store/
+*.build/
+*.dist/
+*.onefile-build/
+
+# временное и распакованное
+*.log
+*.tmp
+*.part
+/out/
+/unpacked/
+.suu_tmp/
+
+# ресурсы игр в репозиторий не кладём
+*.db
+*.db[0-9a-z]
+*.xdb
+*.xdb[0-9a-z]
+*.xrp
+*.xp
+*.xp[0-9]
+*.7z
+*.rar
+*.zip

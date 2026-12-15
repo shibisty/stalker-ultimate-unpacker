@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=S.T.A.L.K.E.R. Ultimate Unpacker
+GenericName=Game Resource Viewer
+Comment=View and unpack resources of X-Ray games, builds and mods
+Comment[ru]=Просмотр и распаковка ресурсов игр, билдов и модов на X-Ray
+Comment[uk]=Перегляд і розпакування ресурсів ігор, білдів і модів на X-Ray
+Exec=stalker-ultimate-unpacker %f
+Icon=stalker-ultimate-unpacker
+Terminal=false
+Categories=Utility;Archiving;Game;
+StartupWMClass=StalkerUltimateUnpacker

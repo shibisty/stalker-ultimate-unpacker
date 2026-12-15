@@ -1,0 +1,6 @@
+PyQt6>=6.6
+PyQt6-QScintilla>=2.14
+numpy>=1.24
+lzallright>=0.2.4
+py7zr>=0.20
+rarfile>=4.1
