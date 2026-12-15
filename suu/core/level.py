@@ -29,11 +29,11 @@ def chunk_list(buf):
     return out
 
 
-def _vbs(u):
+def vbuffers_dx9(u):
     n = struct.unpack_from("<I", u, 0)[0]
     p, out = 4, []
     for _ in range(n):
-        stride, pos, pos_t, nor, tc, tc_t, tan, bino = 0, -1, 2, -1, -1, 1, -1, -1
+        stride, pos, pos_t, nor, nor_t, tc, tc_t, tan, bino, col, tc1 = 0, -1, 2, -1, 4, -1, 1, -1, -1, -1, -1
         while True:
             stream, off, typ, _m, usage, ui = struct.unpack_from("<HHBBBB", u, p)
             p += 8
@@ -43,13 +43,17 @@ def _vbs(u):
             if usage == 0 and pos < 0:
                 pos, pos_t = off, typ
             elif usage == 3:
-                nor = off
+                nor, nor_t = off, typ
             elif usage == 6:
                 tan = off
             elif usage == 7:
                 bino = off
             elif usage == 5 and ui == 0:
                 tc, tc_t = off, typ
+            elif usage == 5 and ui == 1:
+                tc1 = off
+            elif usage == 10:
+                col = off
         count = struct.unpack_from("<I", u, p)[0]
         p += 4
         raw = np.frombuffer(u, np.uint8, stride * count, p).reshape(count, stride)
@@ -57,7 +61,9 @@ def _vbs(u):
         vb = {"count": count, "ok": pos >= 0 and pos_t in (2, 3)}
         if vb["ok"]:
             vb["pos"] = np.ascontiguousarray(raw[:, pos:pos + 12]).view("<f4")
-            if nor >= 0:
+            if nor >= 0 and nor_t == 2:   # FLOAT3 (builds of 2003)
+                nb = np.ascontiguousarray(raw[:, nor:nor + 12]).view("<f4").copy()
+            elif nor >= 0:
                 nb = raw[:, nor:nor + 3][:, ::-1].astype(np.float32) * (2 / 255) - 1
             else:
                 nb = np.tile(np.array([0, 1, 0], np.float32), (count, 1))
@@ -76,11 +82,16 @@ def _vbs(u):
                     uv[:, 1] += raw[:, bino + 3].astype(np.float32) / 255
                 uv /= 1024
             vb["uv"] = uv
+            # lighting baked by xrLC: hemisphere (sky) in the normal's alpha; vertex-lit geometry has a colour
+            # (BGRA: static lights + sun in alpha); lightmapped geometry has a second UV set (x 1/32768)
+            vb["hemi"] = raw[:, nor + 3].copy() if nor >= 0 and nor_t != 2 else np.full(count, 255, np.uint8)
+            vb["col"] = raw[:, col:col + 4].copy() if col >= 0 else None
+            vb["uv2"] = np.ascontiguousarray(raw[:, tc1:tc1 + 4]).view("<i2").astype(np.float32) / 32768 if tc1 >= 0 else None
         out.append(vb)
     return out
 
 
-def _ibs(u):
+def ibuffers(u):
     n = struct.unpack_from("<I", u, 0)[0]
     p, out = 4, []
     for _ in range(n):
@@ -108,8 +119,12 @@ def _swis(u):
 
 
 def split_shader(s):
+    """"shader/texture,lightmap" -> (shader, texture, lightmap)"""
     i = s.find("/")
-    return (s, "") if i < 0 else (s[:i], s[i + 1:].split(",")[0])
+    if i < 0:
+        return s, "", ""
+    t = s[i + 1:].split(",")
+    return s[:i], t[0], t[1] if len(t) > 1 else ""
 
 
 def parse(level, geom):
@@ -123,7 +138,7 @@ def parse(level, geom):
     version = struct.unpack_from("<H", top[HEADER], 0)[0] if HEADER in top and len(top[HEADER]) >= 2 else 0
     sh = top[SHADERS]
     shaders = [s.decode("cp1251", "replace") for s in sh[4:].split(b"\0")][:struct.unpack_from("<I", sh, 0)[0]]
-    vbs, ibs = _vbs(g[VB]), _ibs(g[IB])
+    vbs, ibs = vbuffers_dx9(g[VB]), ibuffers(g[IB])
     swis = _swis(g[SWIS]) if SWIS in g else []
     groups = {}
     shown = skipped = total = 0
@@ -156,24 +171,45 @@ def parse(level, geom):
             skipped += 1
             continue
         V = vbs[vb]
-        pos, nor = V["pos"][vb_off:vb_off + vb_cnt], V["nor"][vb_off:vb_off + vb_cnt]
+        sl = slice(vb_off, vb_off + vb_cnt)
+        pos, nor, hemi = V["pos"][sl], V["nor"][sl], V["hemi"][sl]
+        light = np.zeros((vb_cnt, 4), np.uint8)   # static r, g, b + hemi
+        sun = np.zeros(vb_cnt, np.uint8)
         if O_TREEDEF2 in sub and len(sub[O_TREEDEF2]) >= 64:
-            m = np.frombuffer(sub[O_TREEDEF2], "<f4", 16).reshape(4, 4)   # row vectors: v * M
+            td = sub[O_TREEDEF2]
+            m = np.frombuffer(td, "<f4", 16).reshape(4, 4)   # row vectors: v * M
             pos = pos @ m[:3, :3] + m[3, :3]
             nor = nor @ m[:3, :3]
-        gr = groups.setdefault(shader, {"pos": [], "nor": [], "uv": [], "idx": [], "n": 0})
+            if len(td) >= 104:   # c_scale, c_bias: rgb, hemi, sun; the vertex factor is the normal's alpha
+                cs, cb = np.frombuffer(td, "<f4", 5, 64), np.frombuffer(td, "<f4", 5, 84)
+                lv = np.clip(hemi[:, None].astype(np.float32) / 255 * cs + cb, 0, 1) * 255
+                light[:, :3], light[:, 3], sun = lv[:, :3], lv[:, 3], lv[:, 4].astype(np.uint8)
+            else:
+                light[:, 3], sun = hemi, hemi
+        elif V["col"] is not None:
+            c = V["col"][sl]
+            light[:, 0], light[:, 1], light[:, 2], light[:, 3], sun = c[:, 2], c[:, 1], c[:, 0], hemi, c[:, 3]
+        else:
+            light[:, 3] = hemi
+        uv = V["uv"][sl]
+        gr = groups.setdefault(shader, {"pos": [], "nor": [], "uv": [], "uv2": [], "light": [], "sun": [], "idx": [], "n": 0})
         gr["pos"].append(pos)
         gr["nor"].append(nor)
-        gr["uv"].append(V["uv"][vb_off:vb_off + vb_cnt])
+        gr["uv"].append(uv)
+        gr["uv2"].append(V["uv2"][sl] if V["uv2"] is not None else uv)
+        gr["light"].append(light)
+        gr["sun"].append(sun)
         gr["idx"].append(ibs[ib][ib_off:ib_off + ib_cnt].astype(np.uint32) + gr["n"])
         gr["n"] += vb_cnt
         shown += 1
     meshes = []
     for si, gr in groups.items():
-        shader, texture = split_shader(shaders[si] if si < len(shaders) else "")
+        shader, texture, lmap = split_shader(shaders[si] if si < len(shaders) else "")
         idx = np.concatenate(gr["idx"])
         if len(idx):
             meshes.append({"pos": np.concatenate(gr["pos"]).astype(np.float32), "nor": np.concatenate(gr["nor"]).astype(np.float32),
-                           "uv": np.concatenate(gr["uv"]).astype(np.float32), "idx": idx.reshape(-1, 3), "texture": texture, "shader": shader})
+                           "uv": np.concatenate(gr["uv"]).astype(np.float32), "uv2": np.concatenate(gr["uv2"]).astype(np.float32),
+                           "light": np.concatenate(gr["light"]), "sun": np.concatenate(gr["sun"]), "lmap": lmap,
+                           "idx": idx.reshape(-1, 3), "texture": texture, "shader": shader})
     return {"version": version, "meshes": meshes, "visuals": total, "shown": shown, "skipped": skipped, "shaders": len(shaders),
             "verts": sum(len(m["pos"]) for m in meshes), "tris": sum(len(m["idx"]) for m in meshes)}

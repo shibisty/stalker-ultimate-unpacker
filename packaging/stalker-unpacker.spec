@@ -12,6 +12,8 @@ ICON = {"win32": "packaging/windows/app.ico", "darwin": "packaging/macos/app.icn
 a = Analysis(
     [os.path.join(ROOT, "main.py")],
     pathex=[ROOT],
+    binaries=[(os.path.join(ROOT, "suu", "core", "native", f), "suu/core/native")
+              for f in os.listdir(os.path.join(ROOT, "suu", "core", "native")) if f.endswith((".dll", ".so", ".dylib"))],
     datas=[(os.path.join(ROOT, "suu", "locales"), "suu/locales"),
            (os.path.join(ROOT, "resources", "icons", "app.png"), "resources/icons")],
     hiddenimports=["PyQt6.Qsci", "PyQt6.QtOpenGL", "PyQt6.QtOpenGLWidgets", "PyQt6.QtMultimedia", "lzallright", "py7zr", "rarfile"],

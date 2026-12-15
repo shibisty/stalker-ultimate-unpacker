@@ -22,7 +22,7 @@ TEXT_EXT = {".ltx", ".xml", ".script", ".lua", ".txt", ".log", ".ini", ".cfg", "
             ".scop", ".sform", ".dlg", ".err", ".fx", ".fxh", ".glsl", ".vert", ".frag", ".cpp", ".hpp", ".c", ".inl", ".py", ".ui"}
 IMAGE_EXT = {".dds", ".tga", ".bmp", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".tif", ".tiff"}
 AUDIO_EXT = {".ogg", ".wav", ".mp3", ".flac", ".wma", ".m4a", ".opus"}
-MODEL_EXT = {".ogf"}
+MODEL_EXT = {".ogf", ".dm"}
 
 
 def human(n):
@@ -278,22 +278,30 @@ class ImageView(QWidget):
         lay.addWidget(self.canvas, 1)
         self._img = None
 
-    def show_data(self, data, name):
-        """Returns info dict for the properties panel."""
-        info = {}
+    @staticmethod
+    def decode(data, name):
+        """Any thread: file bytes -> (QImage, info dict for the properties panel)."""
         if data[:4] == b"DDS ":
             from ..core import dds
             w, h, px, i = dds.decode(data)
             img = QImage(px, w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
-            info = {"format": "DDS " + i["format"], "dims": f"{w} × {h}", "mips": i["mips"], "cube": i["cube"]}
-        else:
-            img = QImage.fromData(data)
-            if img.isNull():
-                raise ValueError("unknown image format")
-            info = {"format": os.path.splitext(name)[1][1:].upper(), "dims": f"{img.width()} × {img.height()}"}
+            return img, {"format": "DDS " + i["format"], "dims": f"{w} × {h}", "mips": i["mips"], "cube": i["cube"]}
+        img = QImage.fromData(data)
+        if img.isNull() and name.lower().endswith(".tga"):   # Qt refuses TGA without the 2.0 footer
+            from ..core import tga
+            w, h, px = tga.decode(data)
+            img = QImage(px, w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
+        if img.isNull():
+            raise ValueError("unknown image format")
+        return img, {"format": os.path.splitext(name)[1][1:].upper(), "dims": f"{img.width()} × {img.height()}"}
+
+    def show_image(self, img, info):
         self._img = img
         self._apply()
         return info
+
+    def show_data(self, data, name):
+        return self.show_image(*self.decode(data, name))
 
     def _apply(self):
         if self._img is None:

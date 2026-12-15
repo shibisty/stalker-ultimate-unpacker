@@ -49,3 +49,14 @@ dist-store/
 *.7z
 *.rar
 *.zip
+
+# образцы для проверки
+_test/
+
+# собранные нативные библиотеки (scripts/build_native.py)
+suu/core/native/*.dll
+suu/core/native/*.so
+suu/core/native/*.dylib
+suu/core/native/*.obj
+suu/core/native/*.lib
+suu/core/native/*.exp

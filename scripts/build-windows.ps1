@@ -50,6 +50,9 @@ if (-not $NoBuild) {
     & $py -m pip install -r (Join-Path $root "requirements-build.txt") --quiet
     if ($LASTEXITCODE -ne 0) { Fail "pip install failed" }
 
+    Step "Native helpers (LZHUF)"
+    & $py (Join-Path $root "scripts\build_native.py")
+
     Step "PyInstaller ($version)"
     if (Test-Path $app) { Remove-Item $app -Recurse -Force }
     & $py -m PyInstaller --noconfirm --clean --distpath $out --workpath (Join-Path $root "build\pyinstaller") `

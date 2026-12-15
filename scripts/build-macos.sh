@@ -18,6 +18,8 @@ if [[ "${1:-}" != "--no-build" ]]; then
   [[ -x .venv-build/bin/python ]] || "$PY" -m venv .venv-build
   .venv-build/bin/python -m pip install --upgrade pip --quiet
   .venv-build/bin/python -m pip install -r requirements-build.txt --quiet
+  echo "==> Native helpers (LZHUF)"
+  .venv-build/bin/python scripts/build_native.py
   echo "==> PyInstaller ($VERSION)"
   rm -rf "$APP" "dist/$NAME"
   .venv-build/bin/python -m PyInstaller --noconfirm --clean --distpath dist --workpath build/pyinstaller packaging/stalker-unpacker.spec

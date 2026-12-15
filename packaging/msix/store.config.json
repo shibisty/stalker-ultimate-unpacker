@@ -6,7 +6,7 @@
   "displayName": "S.T.A.L.K.E.R. Ultimate Unpacker",
   "shortName": "Ultimate Unpacker",
   "description": "Resource viewer and unpacker for X-Ray engine games, builds and mods: archives, models, levels, textures, sounds, scripts.",
-  "version": "0.1.0.0",
+  "version": "0.2.0.0",
   "languages": ["en-us", "ru-ru", "uk-ua"],
   "minWindowsVersion": "10.0.17763.0",
   "maxVersionTested": "10.0.26100.0"

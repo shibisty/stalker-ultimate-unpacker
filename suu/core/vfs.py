@@ -3,9 +3,11 @@ a single archive, or any folder. Archives (X-Ray and zip/7z/rar) also open in pl
 import hashlib
 import os
 import re
+import threading
 
 from .archive import ArchiveError, cache_dir, is_archive_name, is_xray_name, open_archive
 
+_LIST_LOCK = threading.RLock()
 SKIP_SCAN = {"gamedata", "_appdata_", "appdata", "bin", "bins", "logs", "savedgames", "screenshots", "shaders_cache"}
 
 
@@ -77,6 +79,10 @@ class Node:
 
     # ---- lazy listing
     def ensure_listed(self):
+        with _LIST_LOCK:   # the tree is listed lazily from the GUI and from texture threads
+            self._ensure_listed()
+
+    def _ensure_listed(self):
         if self.is_dir:
             if self.listed:
                 return

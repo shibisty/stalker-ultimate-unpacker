@@ -16,6 +16,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 import zipfile
 
 from . import crypt, lzhuf, lzo
@@ -167,6 +168,7 @@ class XrayArchive(Archive):
             except OSError:
                 pass
         self._f = None
+        self._lock = threading.Lock()
 
     def _parse(self):
         header, tab = None, None
@@ -244,10 +246,11 @@ class XrayArchive(Archive):
                     self.prefix = ep + "/" if ep else ""
 
     def read(self, e):
-        if self._f is None:
-            self._f = open(self.path, "rb")
-        self._f.seek(e.offset)
-        data = self._f.read(e.packed)
+        with self._lock:   # one file handle; unpacking runs outside the lock (texture threads)
+            if self._f is None:
+                self._f = open(self.path, "rb")
+            self._f.seek(e.offset)
+            data = self._f.read(e.packed)
         if e.method == "lzo":
             return lzo.decompress(data, e.real)
         if e.method == "lzhuf":
@@ -298,7 +301,33 @@ def _run(args):
     return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
 
 
-class SevenZipCli(Archive):
+def _unpacked_dir(path):
+    st = os.stat(path)
+    key = hashlib.sha1(f"{os.path.abspath(path)}|{st.st_size}|{int(st.st_mtime)}".encode()).hexdigest()[:20]
+    return os.path.join(cache_dir(), "unpacked", key)
+
+
+class _WholeArchive:
+    """Solid 7z/rar: reading one file means unpacking the block from its start, and a level needs hundreds of files.
+    So the first read unpacks the whole archive into the cache in one pass; later reads come from disk."""
+
+    def _whole(self):
+        with self._xlock:
+            d = _unpacked_dir(self.path)
+            if not os.path.isfile(os.path.join(d, ".complete")):
+                shutil.rmtree(d, ignore_errors=True)
+                os.makedirs(d, exist_ok=True)
+                self._extract_all(d)
+                open(os.path.join(d, ".complete"), "w").close()
+            return d
+
+    def read(self, e):
+        p = os.path.join(self._whole(), *e.offset.replace("\\", "/").split("/"))
+        with open(p, "rb") as f:
+            return f.read()
+
+
+class SevenZipCli(_WholeArchive, Archive):
     """7z, rar, self-extracting .exe and anything else 7-Zip opens, through the 7z executable."""
     kind = "7z"
 
@@ -318,12 +347,12 @@ class SevenZipCli(Archive):
                 continue
             self.entries.append(Entry(norm(d["Path"]), d["Path"], int(d.get("Size") or 0), int(d.get("Packed Size") or 0), "7z"))
         self.info = {"layout": os.path.splitext(path)[1].lstrip(".").lower() or "7z", "files": len(self.entries)}
+        self._xlock = threading.Lock()
 
-    def read(self, e):
-        r = _run([self._exe, "e", "-so", "-p", self.path, e.offset])
+    def _extract_all(self, dest):
+        r = _run([self._exe, "x", "-y", "-p", "-scsUTF-8", "-o" + dest, self.path])
         if r.returncode > 1:
             raise ArchiveError(r.stderr.decode("utf-8", "replace").strip() or "7z error")
-        return r.stdout
 
     def extract_many(self, entries, dest):
         """Solid archives: one pass for many files (much faster than file by file)."""
@@ -336,7 +365,7 @@ class SevenZipCli(Archive):
             raise ArchiveError(r.stderr.decode("utf-8", "replace").strip() or "7z error")
 
 
-class Py7zArchive(Archive):
+class Py7zArchive(_WholeArchive, Archive):
     kind = "7z"
 
     def __init__(self, path):
@@ -348,16 +377,14 @@ class Py7zArchive(Archive):
                 if not i.is_directory:
                     self.entries.append(Entry(norm(i.filename), i.filename, i.uncompressed, i.compressed or 0, "7z"))
         self.info = {"layout": "7z", "files": len(self.entries)}
+        self._xlock = threading.Lock()
 
-    def read(self, e):
-        d = tempfile.mkdtemp(prefix="suu7z_")
+    def _extract_all(self, dest):
         try:
             with self._py7zr.SevenZipFile(self.path) as z:
-                z.extract(path=d, targets=[e.offset])
-            with open(os.path.join(d, e.offset), "rb") as f:
-                return f.read()
-        finally:
-            shutil.rmtree(d, ignore_errors=True)
+                z.extractall(dest)
+        except self._py7zr.exceptions.UnsupportedCompressionMethodError as e:
+            raise ArchiveError(f"{self.name}: this archive needs 7-Zip (7z.exe) installed: {e}") from None
 
 
 class RarArchive(Archive):

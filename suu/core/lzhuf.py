@@ -1,6 +1,12 @@
 """LZHUF (LZSS + adaptive Huffman, Okumura 1988) as used by xrCore: N=4096, F=60, the tree is rebuilt at root
 frequency 0x4000. X-Ray packs chunks flagged 0x80000000 this way (archive file tables, files of .xrp archives).
-Input: u32 unpacked size + bit stream."""
+Input: u32 unpacked size + bit stream.
+
+The native decoder (native/lzhuf.c, built by scripts/build_native.py) is ~100 times faster; without it the pure
+Python one below is used."""
+import ctypes
+import os
+import sys
 N, F, THRESHOLD = 4096, 60, 2
 N_CHAR = 256 - THRESHOLD + F
 T = N_CHAR * 2 - 1
@@ -23,7 +29,45 @@ class LzhufError(ValueError):
     pass
 
 
+def _load_native():
+    names = {"win32": "lzhuf.dll", "darwin": "lzhuf.dylib"}.get(sys.platform, "lzhuf.so")
+    for d in (os.path.join(os.path.dirname(os.path.abspath(__file__)), "native"),
+              os.path.join(getattr(sys, "_MEIPASS", ""), "suu", "core", "native")):
+        p = os.path.join(d, names)
+        if os.path.isfile(p):
+            try:
+                lib = ctypes.CDLL(p)
+                fn = lib.lzhuf_decode
+                fn.argtypes = (ctypes.c_char_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_int64)
+                fn.restype = ctypes.c_int64
+                return fn
+            except (OSError, AttributeError):
+                pass
+    return None
+
+
+_native = _load_native()
+BACKEND = "native" if _native else "python"
+
+
 def decompress(src, out_size=None) -> bytes:
+    if _native is not None:
+        src = bytes(src)
+        if out_size is None:
+            if len(src) < 4:
+                raise LzhufError("LZHUF: stream too short")
+            size, body = int.from_bytes(src[:4], "little"), src[4:]
+        else:
+            size, body = out_size, src
+        if size > max(1 << 16, len(src) * 64):
+            raise LzhufError(f"LZHUF: implausible size {size} (encrypted or damaged data)")
+        out = ctypes.create_string_buffer(size)
+        _native(body, len(body), out, size)   # ctypes releases the GIL: other threads keep working
+        return out.raw
+    return decompress_py(src, out_size)
+
+
+def decompress_py(src, out_size=None) -> bytes:
     src = bytes(src)
     ip = 0
     if out_size is None:

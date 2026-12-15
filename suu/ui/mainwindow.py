@@ -2,13 +2,14 @@
 import html
 import json
 import os
+import struct
 import shutil
 import tempfile
 
 from PyQt6.QtCore import QMimeData, QSettings, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QDrag, QGuiApplication
 from PyQt6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFileIconProvider, QFrame, QGridLayout, QHBoxLayout, QLabel,
-                             QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QSplitter,
+                             QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QSplitter,
                              QStackedWidget, QTextBrowser, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from .. import APP_NAME, APP_VERSION
@@ -36,6 +37,10 @@ CARDS = [  # title, description key, badge key, id
     ("S.T.A.L.K.E.R. 2: Heart of Chornobyl", "game.s2", "badge.planned", "s2"),
     ("@game.any_title", "game.any", "", "any"),
 ]
+
+
+class _Cancelled(Exception):
+    pass
 
 
 class Task(QThread):
@@ -122,6 +127,14 @@ class MainWindow(QMainWindow):
         self._filter_timer.setSingleShot(True)
         self._filter_timer.setInterval(300)
         self._filter_timer.timeout.connect(self._apply_filter)
+        self._load_token = 0
+        self._load_task = None
+        self._base_rows = []
+        self._bg = set()   # running background loads (kept referenced until they finish)
+        self._load_show = QTimer(self)
+        self._load_show.setSingleShot(True)
+        self._load_show.setInterval(150)
+        self._load_show.timeout.connect(lambda: self.views.setCurrentWidget(self.v_load))
         self.build_ui()
 
     @staticmethod
@@ -139,6 +152,12 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self._start_page())
         self.stack.addWidget(self._browser_page())
         self.statusBar().showMessage("")
+        self.status_bar = QProgressBar()
+        self.status_bar.setMaximumWidth(220)
+        self.status_bar.setMaximumHeight(12)
+        self.status_bar.setTextVisible(False)
+        self.status_bar.hide()
+        self.statusBar().addPermanentWidget(self.status_bar)
         if self.vfs:
             self._populate()
             self.stack.setCurrentIndex(1)
@@ -352,8 +371,22 @@ class MainWindow(QMainWindow):
         self.v_msg.setWordWrap(True)
         self.v_text, self.v_hex, self.v_image = TextView(), HexView(), ImageView()
         self.v_audio, self.v_model = AudioView(self.settings), ModelView()
+        self.v_load = QWidget()
+        ll2 = QVBoxLayout(self.v_load)
+        ll2.addStretch(1)
+        self.load_label = QLabel("")
+        self.load_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.load_label.setWordWrap(True)
+        self.load_bar = QProgressBar()
+        self.load_bar.setMaximumWidth(420)
+        self.load_bar.setTextVisible(False)
+        cancel = QPushButton(tr("unpack.cancel"))
+        cancel.clicked.connect(self._cancel_load)
+        for w in (self.load_label, self.load_bar, cancel):
+            ll2.addWidget(w, 0, Qt.AlignmentFlag.AlignHCenter)
+        ll2.addStretch(2)
         self.v_gl = GLView() if GLView else None
-        for v in (self.v_msg, self.v_text, self.v_hex, self.v_image, self.v_audio, self.v_model) + ((self.v_gl,) if self.v_gl else ()):
+        for v in (self.v_msg, self.v_load, self.v_text, self.v_hex, self.v_image, self.v_audio, self.v_model) + ((self.v_gl,) if self.v_gl else ()):
             self.views.addWidget(v)
         ml.addWidget(self.views, 1)
         split.addWidget(mid)
@@ -445,12 +478,20 @@ class MainWindow(QMainWindow):
             return VFS.mount(target, progress=lambda i, n, name: task.progress.emit(i, n, name), scan=select is None)
 
         self.task = Task(work, self)
-        self.task.progress.connect(lambda i, n, name: self.statusBar().showMessage(tr("status.mounting", name=name, i=i + 1, n=n)))
+        self.status_bar.setRange(0, 0)
+        self.status_bar.show()
+
+        def mount_progress(i, n, name):
+            self.statusBar().showMessage(tr("status.mounting", name=name, i=i + 1, n=n))
+            self.status_bar.setRange(0, n)
+            self.status_bar.setValue(i + 1)
+        self.task.progress.connect(mount_progress)
         self.task.done.connect(lambda v, err: self._mounted(v, err, path, select))
         self.task.start()
 
     def _mounted(self, vfs, err, path, select):
         QApplication.restoreOverrideCursor()
+        self.status_bar.hide()
         self.task = None
         if err is not None:
             self.statusBar().showMessage("")
@@ -563,7 +604,12 @@ class MainWindow(QMainWindow):
         return f'<tr><td style="color:{theme.palette()["muted"]};padding:2px 10px 2px 0;white-space:nowrap">{html.escape(str(k))}</td><td>{html.escape(str(v))}</td></tr>'
 
     def _preview(self, node):
+        """Show a file: the properties at once, the content after a background load (reading from an archive,
+        unpacking, parsing a model or a level) - the window stays responsive, a progress bar shows the stages."""
         self._cur = node
+        self._load_token += 1
+        if self._load_task is not None:
+            self._load_task.cancel = True   # the old load stops at its next stage; its result is dropped
         self.v_audio.stop()
         if self.v_gl and self.views.currentWidget() is self.v_gl:
             self.v_gl.clear()   # free the buffers of the previous model or level
@@ -572,107 +618,239 @@ class MainWindow(QMainWindow):
         if node.is_dir:
             rows.append((tr("prop.type"), tr("prop.folder")))
             self._msg(node.name)
+            self._set_props(rows)
+            return
+        rows.append((tr("prop.size"), f"{human(node.size)} ({node.size})" if node.size >= 0 else "?"))
+        if node.archive is not None:
+            e = node.entry
+            rows.append((tr("prop.source"), node.archive.name))
+            if e.packed and e.packed != e.real:
+                rows.append((tr("prop.packed"), human(e.packed)))
+            rows.append((tr("prop.method"), {"lzo": "LZO1X", "lzhuf": "LZHUF", None: tr("prop.none")}.get(e.method, e.method)))
+            if e.crc is not None:
+                rows.append((tr("prop.crc"), f"{e.crc:08X}"))
         else:
-            rows.append((tr("prop.size"), f"{human(node.size)} ({node.size})" if node.size >= 0 else "?"))
-            if node.archive is not None:
-                e = node.entry
-                rows.append((tr("prop.source"), node.archive.name))
-                if e.packed and e.packed != e.real:
-                    rows.append((tr("prop.packed"), human(e.packed)))
-                rows.append((tr("prop.method"), {"lzo": "LZO1X", "lzhuf": "LZHUF", None: tr("prop.none")}.get(e.method, e.method)))
-                if e.crc is not None:
-                    rows.append((tr("prop.crc"), f"{e.crc:08X}"))
-            else:
-                rows.append((tr("prop.source"), tr("prop.disk")))
-                if node.shadow:
-                    rows.append(("", tr("prop.overrides", a=node.shadow)))
-            try:
-                rows += self._preview_file(node)
-            except Exception as e:  # noqa: BLE001
-                self._msg(tr("view.error", e=e))
+            rows.append((tr("prop.source"), tr("prop.disk")))
+            if node.shadow:
+                rows.append(("", tr("prop.overrides", a=node.shadow)))
+        self._set_props(rows)
+        self._base_rows = rows
+        if node.size > PREVIEW_LIMIT and not node.is_archive:
+            self._msg(tr("view.too_big", s=human(node.size)))
+            return
+        token, gl = self._load_token, bool(self.v_gl and self.v_gl.ok)
+        self.load_label.setText(tr("load.reading", name=node.name))
+        self.load_bar.setRange(0, 0)
+        self._load_show.start()   # the progress page appears only if the load takes a while (no flicker)
+        task = Task(lambda t: self._load(node, t, gl), self)
+        task.progress.connect(lambda d, n, text: self._load_progress(token, d, n, text))
+        task.done.connect(lambda res, err: self._load_done(token, node, res, err))
+        task.finished.connect(lambda: self._bg.discard(task))
+        self._bg.add(task)
+        self._load_task = task
+        task.start()
+
+    def _set_props(self, rows):
         self.props.setHtml('<table cellspacing="0">' + "".join(self._row(k, v) for k, v in rows) + "</table>")
+
+    def _load_progress(self, token, done, total, text):
+        if token != self._load_token:
+            return
+        self.load_label.setText(text)
+        self.load_bar.setRange(0, total)
+        self.load_bar.setValue(done)
+        self.statusBar().showMessage(text)
+
+    def _cancel_load(self):
+        if self._load_task is not None:
+            self._load_task.cancel = True
+        self._load_token += 1
+        self._load_show.stop()
+        self._msg(tr("load.cancelled"))
+        self.statusBar().clearMessage()
 
     def _msg(self, text):
         self.v_msg.setText(text)
         self.views.setCurrentWidget(self.v_msg)
 
-    def _preview_file(self, node):
-        rows = []
+    # ---- worker thread: no widgets here
+    def _load(self, node, task, gl):
+        def stage(i, n, text):
+            if task.cancel:
+                raise _Cancelled()
+            task.progress.emit(i, n, text)
         if node.is_archive:
-            rows.append((tr("prop.type"), tr("prop.archive")))
-            try:
-                node.ensure_listed()
-                arc = node.opened
-                if arc:
-                    rows.append((tr("prop.files"), arc.info.get("files", "")))
-                    rows.append((tr("prop.layout"), arc.info.get("layout", "")))
-                    if arc.info.get("encrypted"):
-                        rows.append((tr("prop.encrypted"), arc.info["encrypted"]))
-                    self._msg(tr("view.archive_hint") + ("\n\n" + arc.info["header"] if arc.info.get("header") else ""))
-                    return rows
-            except Exception as e:  # noqa: BLE001
-                self._msg(tr("view.error", e=e))
-                return rows
-        if node.size > PREVIEW_LIMIT:
-            self._msg(tr("view.too_big", s=human(node.size)))
-            return rows
-        if node.name.lower() == "level" and node.parent is not None and self.v_gl and self.v_gl.ok:
+            stage(0, 1, tr("load.archive", name=node.name))
+            node.ensure_listed()
+            return {"kind": "archive", "arc": node.opened}
+        if gl and node.name.lower() == "level" and node.parent is not None:
             node.parent.ensure_listed()
             head = node.read_head(16)
             if len(head) >= 8 and int.from_bytes(head[:4], "little") & 0x7FFFFFFF < 64:
-                return rows + self._preview_level(node)
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            data = node.read()
-        finally:
-            QApplication.restoreOverrideCursor()
+                return self._load_level(node, stage)
+        stage(0, 2, tr("load.reading", name=node.name))
+        data = node.read()
+        stage(1, 2, tr("load.parsing", name=node.name))
         kind = kind_of(node.name, data[:4096])
         if kind == "image":
             try:
-                i = self.v_image.show_data(data, node.name)
-                rows += [(tr("prop.format"), i.get("format", "")), (tr("prop.dims"), i.get("dims", ""))]
-                if i.get("mips"):
-                    rows.append((tr("prop.mips"), i["mips"]))
-                if i.get("cube"):
-                    rows.append(("", tr("prop.cube")))
-                self.views.setCurrentWidget(self.v_image)
-                return rows
+                img, info = ImageView.decode(data, node.name)
+                return {"kind": "image", "img": img, "info": info}
             except Exception as e:  # noqa: BLE001
-                rows.append(("", str(e)))
-                kind = "hex"
+                return {"kind": "hex", "data": data, "note": str(e)}
+        if kind == "model":
+            try:
+                m = self._parse_model(node, data)
+                res = self._resolver(node)
+                prep = GLView.prepare_scene(m["meshes"]) if gl else None
+                return {"kind": "model", "m": m, "res": res, "prep": prep}
+            except Exception as e:  # noqa: BLE001
+                return {"kind": "hex", "data": data, "note": str(e)}
+        if kind == "text":
+            text, enc = decode_text(data)
+            return {"kind": "text", "text": text, "enc": enc}
+        return {"kind": kind, "data": data}
+
+    def _parse_model(self, node, data):
+        from ..core import ogf
+        if node.name.lower().endswith(".dm"):
+            from ..core import details
+            dm = details.dm_mesh(data)
+            return {"format": "DM", "type": dm["shader"].replace(" details", ""), "meshes": [dm], "bones": [], "motion_refs": [],
+                    "verts": len(dm["pos"]), "tris": len(dm["idx"])}
+        if len(data) > 8 and data[8] in (2, 3):   # OGF v2/v3: the 2001 demos and the builds up to 2004
+            from ..core import ogf_old
+            parent = node.parent
+
+            def child(name):
+                if parent is None:
+                    return None
+                parent.ensure_listed()
+                c = (parent.children or {}).get(name.lower())
+                return c.read() if c is not None and not c.is_dir else None
+            m = ogf_old.parse(data, child)
+            m["format"] = f"OGF v{m['version']}"
+            m["motion_refs"] = []
+            if not m["meshes"]:
+                raise ValueError(tr("view.no_mesh"))
+            return m
+        m = ogf.parse(data)
+        m["format"] = f"OGF v{m['version']}"
+        return m
+
+    def _load_level(self, node, stage):
+        from ..core import level, level_old
+        N = 6
+        geom = (node.parent.children or {}).get("level.geom")
+        stage(0, N, tr("load.reading", name="level"))
+        data = node.read()
+        ver = level_old.version_of(data)
+        if ver is None:
+            raise level.LevelError(tr("view.bad_level"))
+        if ver <= 12:   # builds up to 2004: the geometry is in the `level` file itself
+            stage(2, N, tr("load.geometry"))
+            r = level_old.parse(data)
+        elif geom is None:
+            raise level.LevelError(tr("view.no_geom"))
+        else:
+            stage(1, N, tr("load.reading", name="level.geom"))
+            g = geom.read()
+            stage(2, N, tr("load.geometry"))
+            r = level.parse(data, g)
+        stage(3, N, tr("load.materials"))
+        res = self._resolver(node, [node.parent.path + "/"])
+        terrain = self._level_materials(node, r["meshes"], res)
+        grass = None
+        det, cf = (node.parent.children or {}).get("level.details"), (node.parent.children or {}).get("level.cform")
+        if det is not None:
+            stage(4, N, tr("load.grass"))
+            cform = r.get("cform") or (cf.read() if cf is not None else None)   # early builds: collision inside `level`
+            if cform:
+                try:
+                    from ..core import details
+                    gm, grass = details.build(det.read(), cform, 3_000_000)
+                    r["meshes"] += gm
+                except Exception as e:  # noqa: BLE001 - the level is shown without grass
+                    grass = str(e)
+        stage(5, N, tr("load.vertices"))
+        r["prep"] = GLView.prepare_scene(r["meshes"])
+        return {"kind": "level", "r": r, "res": res, "terrain": terrain, "grass": grass}
+
+    # ---- back in the GUI thread
+    def _load_done(self, token, node, res, err):
+        if token != self._load_token:
+            return   # the user has chosen another file meanwhile
+        self._load_task = None
+        self._load_show.stop()
+        self.statusBar().clearMessage()
+        rows = list(self._base_rows)
+        if err is not None:
+            if not isinstance(err, _Cancelled):
+                self._msg(tr("view.error", e=err))
+            return
+        try:
+            rows += self._show_result(node, res)
+        except Exception as e:  # noqa: BLE001
+            self._msg(tr("view.error", e=e))
+        self._set_props(rows)
+
+    def _show_result(self, node, res):
+        rows, kind = [], res["kind"]
+        if kind == "archive":
+            arc = res["arc"]
+            rows.append((tr("prop.type"), tr("prop.archive")))
+            if arc:
+                rows += [(tr("prop.files"), arc.info.get("files", "")), (tr("prop.layout"), arc.info.get("layout", ""))]
+                if arc.info.get("encrypted"):
+                    rows.append((tr("prop.encrypted"), arc.info["encrypted"]))
+                self._msg(tr("view.archive_hint") + ("\n\n" + arc.info["header"] if arc.info.get("header") else ""))
+            return rows
+        if kind == "level":
+            return self._show_level(res)
+        if kind == "image":
+            i = self.v_image.show_image(res["img"], res["info"])
+            rows += [(tr("prop.format"), i.get("format", "")), (tr("prop.dims"), i.get("dims", ""))]
+            if i.get("mips"):
+                rows.append((tr("prop.mips"), i["mips"]))
+            if i.get("cube"):
+                rows.append(("", tr("prop.cube")))
+            self.views.setCurrentWidget(self.v_image)
+            return rows
         if kind == "audio":
-            i = self.v_audio.show_data(data, node.name)
+            i = self.v_audio.show_data(res["data"], node.name)
             rows.append((tr("prop.format"), i.get("format", "")))
             self.views.setCurrentWidget(self.v_audio)
             return rows
         if kind == "model":
-            try:
-                from ..core import ogf
-                m = ogf.parse(data)
-                if self.v_gl and self.v_gl.ok:
-                    self.v_gl.set_scene(m["meshes"], self._resolver(node), "orbit")
-                else:
-                    self.v_model.show_model(m)
-                tex = sorted({x["texture"] for x in m["meshes"] if x["texture"]})
-                rows += [(tr("prop.format"), f"OGF v{m['version']}"), (tr("prop.type"), m["type"]), (tr("prop.meshes"), len(m["meshes"])),
-                         (tr("prop.verts"), m["verts"]), (tr("prop.tris"), m["tris"])]
-                if m["bones"]:
-                    rows.append((tr("prop.bones"), len(m["bones"])))
-                if m["motion_refs"]:
-                    rows.append((tr("prop.motions"), ", ".join(m["motion_refs"])))
-                rows += [(tr("prop.textures") if i == 0 else "", t) for i, t in enumerate(tex)]
-                self._show_3d(m)
-                return rows
-            except Exception as e:  # noqa: BLE001
-                rows.append(("", str(e)))
-                kind = "hex"
+            m = res["m"]
+            if res["prep"] is not None and self.v_gl and self.v_gl.ok:
+                self.v_gl.set_prepared(res["prep"], res["res"], "orbit")
+            else:
+                self.v_model.show_model(m)
+            tex = sorted({x["texture"] for x in m["meshes"] if x["texture"]})
+            rows += [(tr("prop.format"), m["format"]), (tr("prop.type"), m["type"]), (tr("prop.meshes"), len(m["meshes"])),
+                     (tr("prop.verts"), m["verts"]), (tr("prop.tris"), m["tris"])]
+            if m["bones"]:
+                rows.append((tr("prop.bones"), len(m["bones"])))
+            if m["motion_refs"]:
+                rows.append((tr("prop.motions"), ", ".join(m["motion_refs"])))
+            elif m.get("motions"):
+                rows.append((tr("prop.motions"), len(m["motions"])))
+            if m.get("bind"):
+                rows.append((tr("prop.bind"), tr("prop.bind_" + m["bind"])))
+            if m.get("missing"):
+                rows.append((tr("prop.missing"), ", ".join(m["missing"])))
+            rows += [(tr("prop.textures") if i == 0 else "", t) for i, t in enumerate(tex)]
+            self._show_3d(m)
+            return rows
         if kind == "text":
-            text, enc = decode_text(data)
-            lines = self.v_text.show_text(text, node.name)
-            rows += [(tr("prop.encoding"), enc), (tr("prop.lines"), lines)]
+            lines = self.v_text.show_text(res["text"], node.name)
+            rows += [(tr("prop.encoding"), res["enc"]), (tr("prop.lines"), lines)]
             self.views.setCurrentWidget(self.v_text)
             return rows
-        self.v_hex.show_data(data)
+        if res.get("note"):
+            rows.append(("", res["note"]))
+        self.v_hex.show_data(res["data"])
         self.views.setCurrentWidget(self.v_hex)
         return rows
 
@@ -694,44 +872,98 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(100, check)
 
     def _resolver(self, node, extra=()):
-        """Texture lookup for a model or level: `textures` folders up the tree from the file, then the game's."""
+        """Texture lookup for a model or level: `textures` folders up the tree from the file (`maps` in the 2001
+        demos), then the game's. DDS first, then TGA and BMP of the early builds."""
         bases = list(extra)
         n = node.parent
         while n is not None:
-            if n.children and "textures" in n.children:
-                bases.append((n.path + "/textures/").lstrip("/"))
+            n.ensure_listed()
+            for sub in ("textures", "maps"):
+                if n.children and sub in n.children:
+                    bases.append((n.path + "/" + sub + "/").lstrip("/"))
             n = n.parent
         for b in ("gamedata/textures/", "textures/"):
             if b not in bases:
                 bases.append(b)
         vfs = self.vfs
 
-        def get(name):
+        def node_of(name, ext=None):
+            name = name.replace("\\", "/")
             for b in bases:
-                f = vfs.find(b + name + ".dds")
-                if f is not None and not f.is_dir:
-                    return f.read()
+                for e in ((ext,) if ext else (".dds", ".tga", ".bmp")):
+                    f = vfs.find(b + name + e)
+                    if f is not None and not f.is_dir:
+                        return f
             return None
+
+        def get(name):
+            f = node_of(name)
+            return f.read() if f is not None else None
+        get.node = node_of
         return get
 
-    def _preview_level(self, node):
-        from ..core import level
-        geom = (node.parent.children or {}).get("level.geom")
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            data = node.read()
-            # XRLC 12 and older keep the geometry in the `level` file itself
-            r = level.parse(data, geom.read() if geom is not None else None)
-        except level.LevelError as e:
-            self._msg(tr("view.no_geom") if geom is None else tr("view.error", e=e))
-            return []
-        finally:
-            QApplication.restoreOverrideCursor()
-        self.v_gl.set_scene(r["meshes"], self._resolver(node, [node.parent.path + "/"]), "fly")
+    def _find_up(self, node, rel):
+        """A game file by its path inside gamedata: looked for up the tree from `node`, then in gamedata/."""
+        n = node.parent
+        while n is not None:
+            f = self.vfs.find((n.path + "/" + rel).lstrip("/"))
+            if f is not None and not f.is_dir:
+                return f
+            n = n.parent
+        f = self.vfs.find("gamedata/" + rel)
+        return f if f is not None and not f.is_dir else None
+
+    def _level_materials(self, node, meshes, res):
+        """Lightmaps, detail textures and terrain layers for the level meshes. Returns a note about the terrain."""
+        from ..core import materials
+        cache = self.vfs.__dict__.setdefault("_mat", {})
+        if "shx" not in cache:
+            f = self._find_up(node, "shaders.xr")
+            cache["shx"] = materials.parse_shaders_xr(f.read()) if f else {}
+            f = self._find_up(node, "textures/textures.ltx")
+            cache["assoc"] = materials.parse_associations(f.read().decode("cp1251", "replace")) if f else {}
+            cache["thm"] = {}
+        shx, assoc, thm = cache["shx"], cache["assoc"], cache["thm"]
+        note = ""
+        for m in meshes:
+            tex, shader = m["texture"].lower(), m["shader"].lower()
+            lm = m.get("lmap", "")
+            if lm.lower().startswith("lmap#") and not res.node(lm) and res.node(lm + "_1"):
+                m["lmap"] = lm + "_1"
+            det = assoc.get(tex)
+            if det is None and tex:
+                if tex not in thm:
+                    f = res.node(tex.replace("\\", "/"), ".thm")
+                    thm[tex] = materials.thm_detail(f.read()) if f else None
+                det = thm[tex]
+            info = shx.get(shader)
+            scale = det[1] if det else 100.0
+            if info and info["layers"] and res.node((tex + "_mask").replace("\\", "/")):
+                m["layers"], m["mask"], m["dscale"] = info["layers"], tex + "_mask", scale
+                note = tr("prop.terrain_mask", s=f"{scale:g}")
+            elif info and info["detail"]:
+                m["detail"], m["dscale"] = info["detail"], scale
+                note = note or tr("prop.terrain_det", d=info["detail"], s=f"{scale:g}")
+            elif det:
+                m["detail"], m["dscale"] = det
+        return note
+
+    def _show_level(self, res):
+        r, terrain, grass = res["r"], res["terrain"], res["grass"]
+        self.v_gl.set_prepared(r["prep"], res["res"], "fly")
         self._show_3d()
         rows = [(tr("prop.format"), tr("prop.level", v=r["version"])), (tr("prop.visuals"), r["visuals"]), (tr("prop.shown"), r["shown"])]
         if r["skipped"]:
             rows.append((tr("prop.skipped"), r["skipped"]))
+        lm = len({m["lmap"] for m in r["meshes"] if m.get("lmap")})
+        if lm:
+            rows.append((tr("prop.lmaps"), lm))
+        if terrain:
+            rows.append((tr("prop.terrain"), terrain))
+        if isinstance(grass, dict) and grass["items"]:
+            rows.append((tr("prop.grass"), tr("prop.grass_val", n=grass["items"], t=grass["tris"], k=round(grass["keep"] * 100))))
+        elif isinstance(grass, str):
+            rows.append((tr("prop.grass"), grass))
         rows += [(tr("prop.batches"), len(r["meshes"])), (tr("prop.verts"), r["verts"]), (tr("prop.tris"), r["tris"])]
         return rows
 

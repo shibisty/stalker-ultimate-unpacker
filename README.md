@@ -20,14 +20,23 @@ light themes, several languages. The formats are ported from the `@gmvjs/xray-v1
 - **X-Ray archives:** `.db*` / `.xdb*` of the games and mods (including the encrypted file table of Shadow of
   Chernobyl), `.db` of the 2006–2007 builds, `.xp*` of the 2003–2005 builds, `.xrp` of the 2002–2003 builds.
 - **General archives:** `.zip`, `.7z`, `.rar`. Any archive opens in the tree like a folder, nested ones too:
-  a build in a `.7z` → `gamedata.xrp` → files.
+  a build in a `.7z` → `gamedata.xrp` → files. A solid `.7z` / `.rar` is unpacked into the cache in one pass on the
+  first read of any file in it; later reads come from disk.
+- **Early builds (2001 – 2005):** OGF v2/v3 models (skeletal ones put together by the bones' IK data or by the first
+  frame of an idle animation; parts in separate files are attached), levels in a single `level` file (XRLC 4–12)
+  with their lightmaps (`L#N`, `lmap#N`), vertex light and grass (`level.details` version 2), TGA and BMP textures.
 - **Preview:**
   - scripts, LTX, XML, shaders with syntax highlighting (QScintilla), Windows-1251 and UTF-8;
   - DDS textures (DXT1/3/5, ATI1/ATI2, uncompressed), TGA, BMP, PNG, JPG;
   - OGG and WAV sound;
   - OGF v4 models with textures (OpenGL; rotate, zoom, wireframe; list of textures, bones, animation references);
-  - levels (`level` + `level.geom`) with textures: free flight through the level (W A S D + mouse), wireframe;
+  - levels (`level` + `level.geom`): free flight (W A S D + mouse), baked lighting (lightmaps, vertex light, sun
+    shadows), terrain with detail textures blended by the mask, grass from `level.details`;
+  - `.dm` details (grass, bushes);
   - everything else as hex.
+- **Background loading:** a file is read, unpacked and parsed in a background thread with a progress bar of its
+  stages and a Cancel button; a level is sent to the graphics card in slices and its textures load in worker threads
+  while you can already fly around it. Choosing another file drops the load in progress.
 - **Unpacking:** "Unpack selected", "Unpack all", the context menu, dragging files and folders from the tree into
   the file manager. A selected archive is unpacked into a folder with its name.
 - **Drop onto the window:** a game folder, an archive or a single file opens at once; the game is detected
@@ -44,9 +53,17 @@ light themes, several languages. The formats are ported from the `@gmvjs/xray-v1
 |---|---|
 | ![Script](docs/screenshots/script.png) | ![Light theme](docs/screenshots/light-theme.png) |
 
-A level (`levels/mp_pool/level`, Call of Pripyat):
+A level (`levels/l01_escape/level`, Shadow of Chernobyl):
 
 ![Level](docs/screenshots/level.png)
+
+![Level](docs/screenshots/level-2.png)
+
+Early builds — build 1098 (February 2002, opened straight from its `.7z`) and a Freedom stalker of build 1623:
+
+| Level | Model |
+|---|---|
+| ![Build 1098](docs/screenshots/build-1098.png) | ![Build 1623 model](docs/screenshots/build-model.png) |
 
 Search in the archive of build 1230 (`gamedata.xrp`):
 
@@ -74,7 +91,13 @@ On the first run `run.bat` creates a `venv` and installs the dependencies. By ha
 | `lzallright` | fast LZO | LZO in pure Python — slow |
 | `py7zr`, `rarfile` | `.7z`, `.rar` | an installed 7-Zip (`7z.exe`) is needed |
 
-When 7-Zip is installed, `.7z` and `.rar` are opened through it, which is faster on large archives.
+When 7-Zip is installed, `.7z` and `.rar` are opened through it. **The `.7z` archives of the builds need 7-Zip:**
+they use the BCJ2 filter, which `py7zr` cannot unpack.
+
+The LZHUF of the early builds (`.xrp` files, compressed chunks) runs in C when `suu/core/native/lzhuf` is built:
+`python scripts/build_native.py` (any C compiler: MinGW gcc — for example the one in `C:\Qt\Tools`, clang or MSVC).
+`run.bat` and the build scripts do it themselves. Without a compiler the pure Python decoder is used, about 30 times
+slower.
 
 ## Building
 
@@ -130,28 +153,41 @@ Testing was done on real game files. Read sample: about every 40th file of each 
 | Levels (`level` + `level.geom`, XRLC 14) | all 82 parsed: SoC 30, CS 30, CoP 22; no visuals skipped; textures found for every material but one (CS, `stancia_2`) |
 | Unpacking a folder | `gamedata/scripts`: SoC — 439 files, CS — 367 files, no errors |
 | `.zip` and `.7z` | an archive with a nested `.db`: listing, reading the nested archive, unpacking |
+| Build 1230 (2002), LZHUF | all 1,796 packed files of `gamedata.xrp` (309 MB) unpack in 11 s in C; the C and Python decoders give the same bytes |
+| Early OGF (v3) | all 306 models of builds 788, 1098, 1623, 1849 parsed; skeletal ones put together (stalkers 1.86 m in T-pose) |
+| Early levels | XRLC 5: demo 788 (2001), 1098 (2002, from `.7z`); XRLC 9: 1230 (from `.xrp`); XRLC 12: 1623, 1849; XRLC 13: 2205 — all visuals shown, no skips; textures found but for 1 (1230) and 1 (1623) |
+| Early grass | `level.details` v2: 1098 (345,164 clumps), 1230 (159,885); v3 with XRLC 13: 2205 |
 | Interface | start page, tree, every kind of preview, themes, search — in Qt on headless Linux (Xvfb) |
-| OpenGL | a model and the `mp_pool` level with textures — software OpenGL (Mesa llvmpipe) |
+| Lighting, terrain, grass | `l01_escape` (SoC 1.0): 6 lightmaps, terrain with the mask and 4 detail textures, grass — 108,626 clumps (14% of the game density) |
+| OpenGL | a model, the `mp_pool` (CoP) and `l01_escape` (SoC) levels — software OpenGL (Mesa llvmpipe); `l01_escape` was opened on Windows by the user (before lighting was added) |
 
 ### Not tested
 
-- Running on Windows, OpenGL on a real graphics card, speed on big levels (3–4.5 million triangles).
+- Lighting, detail textures and grass on Windows and on a graphics card; on CS and CoP levels (only parsing was checked).
+- Speed on big levels (3–4.5 million triangles plus up to 3 million for grass).
 - Sound: playback on a machine with an audio device.
 - Dropping onto the window and dragging from the tree into the file manager (cannot be checked headless).
 - Call of Pripyat archives (only the unpacked game was available).
 - `.rar`, and working through `7z.exe`.
 - `.xp*` of the 2003–2005 builds (the parser is written, no sample was checked).
+- Levels of XRLC 8 (builds 1096, 1114, 1154), 10–11 (1475 – 1569) and build 1472 (DX9 buffers in XRLC 9): the parser
+  is written, no samples were checked. The `level` file of build 1833 (`podval_np_04_r2`) is empty in the archive.
+- The early-level lighting is checked by eye only on software OpenGL.
 - Lost Alpha, OLR, OGSR, IX-Ray, Anomaly (X-Ray Monolith), Enhanced Edition — no samples were available.
 
 ## Known limitations
 
-- Models have no skeleton or animations. OGF older than v4 (builds before 2004) is not read.
-- Levels: static geometry with the base texture only. No grass (`level.details`), lightmaps, sky or spawned
-  objects; levels of the builds before 2005 (a single `level` file, XRLC 12 and older) do not open.
+- Models have no animations; skeletal ones are shown in their bind pose. The 2001 – 2003 models without IK data
+  stand in the first frame of an idle animation (in the engine they have no bind pose at all).
+- Levels: no sky, spawned objects or dynamic lights. Lighting is the baked one with a single nominal "day"
+  (brightness: + and −). Grass is thinned to 3 million triangles and placed by the game's rules, but not clump for
+  clump.
 - Transparency (glass, water, grates) is guessed from shader and texture names, so mistakes are possible.
 - Without OpenGL 2.1 models are drawn in software (no textures) and levels are not shown.
-- `.thm`, `.xr`, `.spawn`, `.omf`, `.object`, `.dm` are shown as hex for now.
-- `.xrp` (LZHUF in pure Python) unpacks slowly, about 1.7 MB/s.
+- `.thm`, `.xr`, `.spawn`, `.omf`, `.object` are shown as hex for now.
+- Without the native library (`scripts/build_native.py`) LZHUF runs in Python at about 1 MB/s.
+- A solid `.7z` of a build is unpacked into the cache whole on the first read (several GB for the big ones); the
+  cache is not cleaned automatically yet.
 - Dragging from the tree first extracts the files into a temporary folder, so big folders cause a pause.
 - Files over 256 MB are not opened for preview (they can still be unpacked).
 - S.T.A.L.K.E.R. 2 (Unreal Engine 5) is not supported.
@@ -168,7 +204,13 @@ Testing was done on real game files. Read sample: about every 40th file of each 
     suu/core/unpack.py      unpacking
     suu/core/dds.py         DDS textures
     suu/core/ogf.py         OGF v4 models
+    suu/core/ogf_old.py     OGF v2/v3 of the early builds
+    suu/core/level_old.py   levels of the early builds: XRLC 4-12
+    suu/core/tga.py         TGA textures
+    suu/core/native/        C helpers (LZHUF), built by scripts/build_native.py
     suu/core/level.py       levels: level + level.geom
+    suu/core/details.py     grass: level.details + level.cform, .dm
+    suu/core/materials.py   detail textures and terrain layers: textures.ltx, .thm, shaders.xr
     suu/ui/glview.py        OpenGL: models and levels
     suu/ui/                 window, previews, themes, languages
     suu/locales/*.json      translations
@@ -183,12 +225,16 @@ The keys of the Shadow of Chernobyl cipher are the constants from the open X-Ray
 
 ## Roadmap
 
-1. Models: skeleton, OMF animations; OGF v2/v3 of the builds; `.object`, `.dm`.
-2. Levels: grass, lightmaps, the old `level` files of the builds.
-3. `.thm`, `.xr`, `.spawn`, sound parameters from the OGG comment.
-4. Fast LZHUF.
+1. Levels as scenes: pick an object with a click; move, rotate and scale it; a context menu on the selected object or
+   prop — unpack exactly it to a chosen folder or export it to Blender.
+2. Export to Blender: levels of every kind — the builds, the released games, Survarium and Metro.
+3. Models: animations (OMF, the builds' motions), `.object`; levels: sky, spawned objects.
+4. `.thm`, `.xr`, `.spawn`, sound parameters from the OGG comment.
 5. Testing on mods and the Enhanced Edition.
-6. S.T.A.L.K.E.R. 2: `.pak` / IoStore.
+6. S.T.A.L.K.E.R. 2 of 2010 – 2011 (the cancelled game).
+7. Survarium (Vostok Engine).
+8. 4A Engine: Metro 2033 – Metro Exodus.
+9. S.T.A.L.K.E.R. 2: Heart of Chornobyl (Unreal Engine 5: `.pak` / IoStore).
 
 ## Credits
 
