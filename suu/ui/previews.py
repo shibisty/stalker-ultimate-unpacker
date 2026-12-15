@@ -19,10 +19,11 @@ except Exception:  # noqa: BLE001
 
 TEXT_EXT = {".ltx", ".xml", ".script", ".lua", ".txt", ".log", ".ini", ".cfg", ".ps", ".vs", ".gs", ".hs", ".ds", ".cs_", ".hlsl",
             ".h", ".s", ".seq", ".bat", ".cmd", ".json", ".md", ".csv", ".sh", ".lst", ".vdf", ".url", ".thm_", ".ogm", ".ppe_",
-            ".scop", ".sform", ".dlg", ".err", ".fx", ".fxh", ".glsl", ".vert", ".frag", ".cpp", ".hpp", ".c", ".inl", ".py", ".ui"}
+            ".scop", ".sform", ".dlg", ".err", ".fx", ".fxh", ".glsl", ".vert", ".frag", ".cpp", ".hpp", ".c", ".inl", ".py", ".ui",
+            ".material", ".options", ".skeleton", ".library", ".effect", ".particle", ".xprj", ".single_sound_options", ".raw_options"}
 IMAGE_EXT = {".dds", ".tga", ".bmp", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".tif", ".tiff"}
 AUDIO_EXT = {".ogg", ".wav", ".mp3", ".flac", ".wma", ".m4a", ".opus"}
-MODEL_EXT = {".ogf", ".dm"}
+MODEL_EXT = {".ogf", ".dm", ".model", ".skinned_model", ".terr"}
 
 
 def human(n):
@@ -114,7 +115,8 @@ class TextView(QWidget):
             return
         p = theme.palette()
         ext = self._ext
-        if ext in (".script", ".lua"):
+        if ext in (".script", ".lua", ".material", ".options", ".skeleton", ".library", ".effect", ".particle", ".xprj",
+                   ".single_sound_options", ".raw_options", ""):
             lexer = QsciLexerLua(self.ed)
         elif ext in (".xml", ".ui", ".dlg"):
             lexer = QsciLexerXML(self.ed)

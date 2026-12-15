@@ -14,6 +14,7 @@ GAMES = {
     "ee": "S.T.A.L.K.E.R. Enhanced Edition",
     "build": "X-Ray build",
     "s2": "S.T.A.L.K.E.R. 2 (Unreal Engine 5)",
+    "s2_2011": "S.T.A.L.K.E.R. 2 (2011 prototype, X-Ray 2.0)",
 }
 
 
@@ -36,6 +37,10 @@ def detect_game(vfs):
     def pick(gid, extra=""):
         return gid, GAMES[gid] + (f" · {extra}" if extra else "")
 
+    if "stalker2-x64.cmd" in blob or "xr2-dsgn" in blob or has("xr2-dsgn/resources") or \
+            (has("resources/exported/models") and has("resources/sources/material_instances")) or \
+            (has("exported/models") and has("sources/material_instances")):
+        return pick("s2_2011")
     m = re.search(r"build[ _-]?(\d{3,4})", src.lower())
     if "anomaly" in blob:
         return pick("anomaly")

@@ -34,6 +34,14 @@ light themes, several languages. The formats are ported from the `@gmvjs/xray-v1
     shadows), terrain with detail textures blended by the mask, grass from `level.details`;
   - `.dm` details (grass, bushes);
   - everything else as hex.
+- **S.T.A.L.K.E.R. 2 — the December 2011 prototype (X-Ray 2.0):** models `.model` / `.skinned_model` with their
+  materials and textures, levels — the editor projects `project.xprj` (models, composites from the library, terrain
+  `.terr`), single terrain cells, the Lua-table configs (`.material`, `.options`, `settings`…) as text. Open the
+  leaked `.7z` itself or the unpacked `xr2-dsgn` folder; the game is detected.
+- **Big solid archives without unpacking them whole:** reading a file unpacks only its solid block into the cache,
+  without the heavy sources (`.psd`, `.mb`, `.tif`…); the free space is checked first, the cache can be moved to
+  another drive and cleared (**Cache…** button). The 16.7 GB / 43 GB prototype archive: listed in 0.7 s, the first
+  model in a minute (its 4 GB block → 757 MB in the cache), the next ones from that block in milliseconds.
 - **Background loading:** a file is read, unpacked and parsed in a background thread with a progress bar of its
   stages and a Cancel button; a level is sent to the graphics card in slices and its textures load in worker threads
   while you can already fly around it. Choosing another file drops the load in progress.
@@ -64,6 +72,12 @@ Early builds — build 1098 (February 2002, opened straight from its `.7z`) and 
 | Level | Model |
 |---|---|
 | ![Build 1098](docs/screenshots/build-1098.png) | ![Build 1623 model](docs/screenshots/build-model.png) |
+
+S.T.A.L.K.E.R. 2 (2011 prototype): the army blockpost `a02_zone_entrance_army_blockpost` and the stalker `neutral_01`:
+
+| Level | Model |
+|---|---|
+| ![S.T.A.L.K.E.R. 2 (2011) level](docs/screenshots/s2-2011-level.png) | ![S.T.A.L.K.E.R. 2 (2011) model](docs/screenshots/s2-2011-model.png) |
 
 Search in the archive of build 1230 (`gamedata.xrp`):
 
@@ -157,6 +171,9 @@ Testing was done on real game files. Read sample: about every 40th file of each 
 | Early OGF (v3) | all 306 models of builds 788, 1098, 1623, 1849 parsed; skeletal ones put together (stalkers 1.86 m in T-pose) |
 | Early levels | XRLC 5: demo 788 (2001), 1098 (2002, from `.7z`); XRLC 9: 1230 (from `.xrp`); XRLC 12: 1623, 1849; XRLC 13: 2205 — all visuals shown, no skips; textures found but for 1 (1230) and 1 (1623) |
 | Early grass | `level.details` v2: 1098 (345,164 clumps), 1230 (159,885); v3 with XRLC 13: 2205 |
+| S.T.A.L.K.E.R. 2 (2011), models | all 1,025 `.model` / `.skinned_model` parsed in 3.3 s; 975 have material settings; 399 distinct textures |
+| S.T.A.L.K.E.R. 2 (2011), levels | all 79 `project.xprj` parsed; the scenario levels: `a01_novice_mine` 2,125 models + 16 terrain cells (0.9 M triangles), `a02_zone_entrance_army_blockpost` 1,653 + 36 (1.0 M), `a03_bomb_shelter` 348 + 4; shown with textures |
+| S.T.A.L.K.E.R. 2 (2011), the `.7z` itself | 15,731 files, 14 solid blocks: listed in 0.7 s; first model 60 s (block 2 → 757 MB in the cache), next 2 ms; checked through `py7zr` |
 | Interface | start page, tree, every kind of preview, themes, search — in Qt on headless Linux (Xvfb) |
 | Lighting, terrain, grass | `l01_escape` (SoC 1.0): 6 lightmaps, terrain with the mask and 4 detail textures, grass — 108,626 clumps (14% of the game density) |
 | OpenGL | a model, the `mp_pool` (CoP) and `l01_escape` (SoC) levels — software OpenGL (Mesa llvmpipe); `l01_escape` was opened on Windows by the user (before lighting was added) |
@@ -173,6 +190,8 @@ Testing was done on real game files. Read sample: about every 40th file of each 
 - Levels of XRLC 8 (builds 1096, 1114, 1154), 10–11 (1475 – 1569) and build 1472 (DX9 buffers in XRLC 9): the parser
   is written, no samples were checked. The `level` file of build 1833 (`podval_np_04_r2`) is empty in the archive.
 - The early-level lighting is checked by eye only on software OpenGL.
+- S.T.A.L.K.E.R. 2 (2011): opening the `.7z` through `7z.exe`, and the GUI with the full-size textures (the GUI was
+  checked on a test set with the textures scaled down to 512 px).
 - Lost Alpha, OLR, OGSR, IX-Ray, Anomaly (X-Ray Monolith), Enhanced Edition — no samples were available.
 
 ## Known limitations
@@ -189,6 +208,11 @@ Testing was done on real game files. Read sample: about every 40th file of each 
 - A solid `.7z` of a build is unpacked into the cache whole on the first read (several GB for the big ones); the
   cache is not cleaned automatically yet.
 - Dragging from the tree first extracts the files into a temporary folder, so big folders cause a pause.
+- S.T.A.L.K.E.R. 2 (2011): no animations (`.clip`), SpeedTree trees, lights, decals; the terrain takes the dominant
+  texture of each triangle (no blending). The projects name models by the library paths of their time and part of the
+  library moved later: a model not found by its path is taken by its unique file name (1,106 such over all levels);
+  438 stay missing. A level touches several solid blocks of the archive: the first open of a big one unpacks up to
+  ~20 GB into the cache — choose a cache folder on a drive with room.
 - Files over 256 MB are not opened for preview (they can still be unpacked).
 - S.T.A.L.K.E.R. 2 (Unreal Engine 5) is not supported.
 
@@ -207,6 +231,7 @@ Testing was done on real game files. Read sample: about every 40th file of each 
     suu/core/ogf_old.py     OGF v2/v3 of the early builds
     suu/core/level_old.py   levels of the early builds: XRLC 4-12
     suu/core/tga.py         TGA textures
+    suu/core/xr2.py         S.T.A.L.K.E.R. 2 (2011), X-Ray 2.0: vfs snapshots, Lua configs, models, levels, terrain
     suu/core/native/        C helpers (LZHUF), built by scripts/build_native.py
     suu/core/level.py       levels: level + level.geom
     suu/core/details.py     grass: level.details + level.cform, .dm
@@ -231,7 +256,7 @@ The keys of the Shadow of Chernobyl cipher are the constants from the open X-Ray
 3. Models: animations (OMF, the builds' motions), `.object`; levels: sky, spawned objects.
 4. `.thm`, `.xr`, `.spawn`, sound parameters from the OGG comment.
 5. Testing on mods and the Enhanced Edition.
-6. S.T.A.L.K.E.R. 2 of 2010 – 2011 (the cancelled game).
+6. S.T.A.L.K.E.R. 2 (2011): animations `.clip`, SpeedTree trees, terrain blending, lights.
 7. Survarium (Vostok Engine).
 8. 4A Engine: Metro 2033 – Metro Exodus.
 9. S.T.A.L.K.E.R. 2: Heart of Chornobyl (Unreal Engine 5: `.pak` / IoStore).

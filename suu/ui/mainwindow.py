@@ -14,7 +14,7 @@ from PyQt6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFileIconProv
 
 from .. import APP_NAME, APP_VERSION
 from ..core import unpack
-from ..core.archive import cache_dir
+from ..core.archive import ACTIVITY, cache_dir, set_cache_dir
 from ..core.vfs import VFS
 from . import i18n, theme
 from .i18n import tr
@@ -34,6 +34,7 @@ CARDS = [  # title, description key, badge key, id
     ("@game.builds_title", "game.builds", "badge.beta", "build"),
     ("@game.mods_title", "game.mods", "badge.untested", "mods"),
     ("S.T.A.L.K.E.R. Enhanced Edition", "game.ee", "badge.untested", "ee"),
+    ("S.T.A.L.K.E.R. 2 (2011)", "game.s2_2011", "badge.beta", "s2_2011"),
     ("S.T.A.L.K.E.R. 2: Heart of Chornobyl", "game.s2", "badge.planned", "s2"),
     ("@game.any_title", "game.any", "", "any"),
 ]
@@ -135,6 +136,12 @@ class MainWindow(QMainWindow):
         self._load_show.setSingleShot(True)
         self._load_show.setInterval(150)
         self._load_show.timeout.connect(lambda: self.views.setCurrentWidget(self.v_load))
+        self._activity = QTimer(self)
+        self._activity.setInterval(300)
+        self._activity.timeout.connect(self._poll_activity)
+        self._activity.start()
+        if self.settings.value("cache_dir", ""):
+            set_cache_dir(self.settings.value("cache_dir"))
         self.build_ui()
 
     @staticmethod
@@ -167,6 +174,9 @@ class MainWindow(QMainWindow):
         w = QWidget()
         lay = QHBoxLayout(w)
         lay.setContentsMargins(0, 0, 0, 0)
+        c = QPushButton(tr("btn.cache"))
+        c.clicked.connect(self._cache_dialog)
+        lay.addWidget(c)
         b = QPushButton(tr("btn.theme_light") if self.theme == "dark" else tr("btn.theme_dark"))
         b.clicked.connect(self._toggle_theme)
         combo = QComboBox()
@@ -661,6 +671,59 @@ class MainWindow(QMainWindow):
         self.load_bar.setValue(done)
         self.statusBar().showMessage(text)
 
+    def _poll_activity(self):
+        """An archive block being unpacked (reading from a solid .7z): shown on the loading page and the status bar."""
+        a = ACTIVITY
+        if not a["text"]:
+            return
+        text = tr("load.unpacking", name=a["text"], pct=a["pct"]) if a["pct"] >= 0 else tr("load.unpacking0", name=a["text"])
+        self.statusBar().showMessage(text)
+        if self.views.currentWidget() is self.v_load:
+            self.load_label.setText(text)
+            if a["pct"] >= 0:
+                self.load_bar.setRange(0, 100)
+                self.load_bar.setValue(a["pct"])
+
+    def _cache_dialog(self):
+        d = cache_dir()
+
+        def size_of(path):
+            total = 0
+            for root, _dirs, files in os.walk(path):
+                for f in files:
+                    try:
+                        total += os.path.getsize(os.path.join(root, f))
+                    except OSError:
+                        pass
+            return total
+        box = QMessageBox(self)
+        box.setWindowTitle(tr("cache.title"))
+        used = size_of(d)
+        box.setText(tr("cache.text", path=d, size=human(used), free=human(shutil.disk_usage(d).free)))
+        b_change = box.addButton(tr("cache.change"), QMessageBox.ButtonRole.ActionRole)
+        b_open = box.addButton(tr("cache.open"), QMessageBox.ButtonRole.ActionRole)
+        b_clear = box.addButton(tr("cache.clear"), QMessageBox.ButtonRole.DestructiveRole)
+        b_default = box.addButton(tr("cache.default"), QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Close)
+        box.exec()
+        c = box.clickedButton()
+        if c is b_change:
+            nd = QFileDialog.getExistingDirectory(self, tr("cache.change"), d)
+            if nd:
+                nd = os.path.join(nd, "StalkerUltimateUnpacker") if os.path.basename(nd) != "StalkerUltimateUnpacker" else nd
+                set_cache_dir(nd)
+                self.settings.setValue("cache_dir", nd)
+        elif c is b_default:
+            set_cache_dir(None)
+            self.settings.setValue("cache_dir", "")
+        elif c is b_open:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(d))
+        elif c is b_clear:
+            if QMessageBox.question(self, tr("cache.title"), tr("cache.confirm", size=human(used))) == QMessageBox.StandardButton.Yes:
+                for name in os.listdir(d):
+                    p = os.path.join(d, name)
+                    shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else os.remove(p)
+
     def _cancel_load(self):
         if self._load_task is not None:
             self._load_task.cancel = True
@@ -683,6 +746,8 @@ class MainWindow(QMainWindow):
             stage(0, 1, tr("load.archive", name=node.name))
             node.ensure_listed()
             return {"kind": "archive", "arc": node.opened}
+        if gl and node.name.lower().endswith(".xprj"):
+            return self._load_xr2_level(node, stage)
         if gl and node.name.lower() == "level" and node.parent is not None:
             node.parent.ensure_listed()
             head = node.read_head(16)
@@ -701,7 +766,7 @@ class MainWindow(QMainWindow):
         if kind == "model":
             try:
                 m = self._parse_model(node, data)
-                res = self._resolver(node)
+                res = self._resolver(node, [m["tex_base"]] if m.get("tex_base") else ())
                 prep = GLView.prepare_scene(m["meshes"]) if gl else None
                 return {"kind": "model", "m": m, "res": res, "prep": prep}
             except Exception as e:  # noqa: BLE001
@@ -711,8 +776,33 @@ class MainWindow(QMainWindow):
             return {"kind": "text", "text": text, "enc": enc}
         return {"kind": kind, "data": data}
 
+    def _xr2_reader(self):
+        vfs = self.vfs
+
+        def read(path):
+            n = vfs.find(path)
+            return n.read() if n is not None and not n.is_dir else None
+        return read
+
     def _parse_model(self, node, data):
         from ..core import ogf
+        low = node.name.lower()
+        if low.endswith((".model", ".skinned_model")):
+            from ..core import xr2
+            m = xr2.build_model(data, node.path, self._xr2_reader())
+            m.update(format="X-Ray 2.0", type="skinned_model" if m["skinned"] else "model", bones=[], motion_refs=[])
+            root, _ = xr2.split_model_path(node.path)
+            m["tex_base"] = (root or "") + "sources/"
+            return m
+        if low.endswith(".terr"):
+            from ..core import xr2
+            kx, _, kz = low[:-5].partition("_")
+            cell = xr2.parse_terrain_cell(data)
+            meshes = xr2.terrain_meshes([(int(kx) if kx.lstrip("-").isdigit() else 0, int(kz) if kz.lstrip("-").isdigit() else 0, cell)])
+            i = node.path.lower().rfind("sources/")
+            return {"format": "X-Ray 2.0 .terr", "type": tr("prop.terrain"), "meshes": meshes, "bones": [], "motion_refs": [],
+                    "verts": sum(len(m["pos"]) for m in meshes), "tris": sum(len(m["idx"]) for m in meshes),
+                    "tex_base": node.path[:i + 8] if i >= 0 else ""}
         if node.name.lower().endswith(".dm"):
             from ..core import details
             dm = details.dm_mesh(data)
@@ -776,6 +866,31 @@ class MainWindow(QMainWindow):
         r["prep"] = GLView.prepare_scene(r["meshes"])
         return {"kind": "level", "r": r, "res": res, "terrain": terrain, "grass": grass}
 
+    def _xr2_index(self, root):
+        """File names of all models under <root>exported/models (for project paths that moved), once per mount."""
+        from ..core import xr2
+        cache = self.vfs.__dict__.setdefault("_xr2_index", {})
+        if root not in cache:
+            base = self.vfs.find(root + "exported/models")
+            rels = [rel for _n, rel in base.walk_files()] if base is not None and base.is_dir else []
+            cache[root] = xr2.model_index(rels)
+        return cache[root]
+
+    def _load_xr2_level(self, node, stage):
+        from ..core import xr2
+        stage(0, 4, tr("load.reading", name=node.name))
+        data = node.read()
+        stage(1, 4, tr("load.objects"))
+        i = node.path.lower().rfind("sources/projects/")
+        index = self._xr2_index(node.path[:i] if i >= 0 else "")
+        r = xr2.build_level(data, node.path, self._xr2_reader(), index=index,
+                            progress=lambda i, n: stage(1, 4, tr("load.models", i=i, n=n)))
+        i = node.path.lower().rfind("sources/projects/")
+        res = self._resolver(node, [node.path[:i] + "sources/" if i >= 0 else ""])
+        stage(3, 4, tr("load.vertices"))
+        r["prep"] = GLView.prepare_scene(r["meshes"])
+        return {"kind": "xr2level", "r": r, "res": res}
+
     # ---- back in the GUI thread
     def _load_done(self, token, node, res, err):
         if token != self._load_token:
@@ -807,6 +922,21 @@ class MainWindow(QMainWindow):
             return rows
         if kind == "level":
             return self._show_level(res)
+        if kind == "xr2level":
+            r = res["r"]
+            self.v_gl.set_prepared(r["prep"], res["res"], "fly")
+            self._show_3d()
+            rows += [(tr("prop.format"), "X-Ray 2.0 project.xprj"), (tr("prop.objects"), r["objects"]),
+                     ("", ", ".join(f"{k} {v}" for k, v in sorted(r["counts"].items(), key=lambda x: -x[1])[:8])),
+                     (tr("prop.placed"), tr("prop.placed_val", n=r["placed"], m=r["models"]))]
+            if r["cells"]:
+                rows.append((tr("prop.terrain"), tr("prop.cells", n=r["cells"])))
+            if r["renamed"]:
+                rows.append((tr("prop.renamed"), len(r["renamed"])))
+            if r["missing"]:
+                rows.append((tr("prop.missing"), f"{len(r['missing'])}: " + ", ".join(r["missing"][:5])))
+            rows += [(tr("prop.batches"), len(r["meshes"])), (tr("prop.verts"), r["verts"]), (tr("prop.tris"), r["tris"])]
+            return rows
         if kind == "image":
             i = self.v_image.show_image(res["img"], res["info"])
             rows += [(tr("prop.format"), i.get("format", "")), (tr("prop.dims"), i.get("dims", ""))]
@@ -840,6 +970,8 @@ class MainWindow(QMainWindow):
                 rows.append((tr("prop.bind"), tr("prop.bind_" + m["bind"])))
             if m.get("missing"):
                 rows.append((tr("prop.missing"), ", ".join(m["missing"])))
+            if m.get("skeleton"):
+                rows.append((tr("prop.skeleton"), m["skeleton"]))
             rows += [(tr("prop.textures") if i == 0 else "", t) for i, t in enumerate(tex)]
             self._show_3d(m)
             return rows

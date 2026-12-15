@@ -1,7 +1,7 @@
 """Extraction of files and folders to disk."""
 import os
 
-from .archive import SevenZipCli
+from .archive import Py7zArchive, SevenZipCli
 
 
 def collect(nodes, skip=()):
@@ -41,7 +41,7 @@ def extract(files, dest, progress=None, cancelled=None):
     # solid 7z/rar: all files of one archive in one pass
     batches = {}
     for f, rel in files:
-        if isinstance(f.archive, SevenZipCli) and total > 3:
+        if isinstance(f.archive, (SevenZipCli, Py7zArchive)) and total > 3:
             batches.setdefault(id(f.archive), (f.archive, []))[1].append((f, rel))
     batched = set()
     for arc, items in batches.values():

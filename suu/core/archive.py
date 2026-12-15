@@ -22,7 +22,7 @@ import zipfile
 from . import crypt, lzhuf, lzo
 
 COMPRESSED = 0x80000000
-XRAY_RE = re.compile(r"\.(x?db[0-9a-z_]{0,12}|xrp|xp[0-9a-z]{0,2})$", re.I)
+XRAY_RE = re.compile(r"\.(x?db[0-9a-z_]{0,12}|xrp|xp\d{0,2})$", re.I)   # .xp, .xp0 ... .xp10 (not .xprj)
 CONTAINER_RE = re.compile(r"\.(zip|7z|rar|pk3|pk4|001)$", re.I)
 
 
@@ -53,11 +53,28 @@ def is_archive_name(name: str) -> bool:
     return is_xray_name(name) or is_container_name(name)
 
 
-def cache_dir() -> str:
+_CACHE_ROOT = None
+
+
+def default_cache_dir():
     base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), ".cache")
-    d = os.path.join(base, "StalkerUltimateUnpacker")
+    return os.path.join(base, "StalkerUltimateUnpacker")
+
+
+def set_cache_dir(path):
+    """The cache folder (parsed tables, nested archives, unpacked blocks of 7z/rar); None = the default one."""
+    global _CACHE_ROOT
+    _CACHE_ROOT = path or None
+
+
+def cache_dir() -> str:
+    d = _CACHE_ROOT or default_cache_dir()
     os.makedirs(d, exist_ok=True)
     return d
+
+
+# What a long archive operation is doing now: the UI shows it ({"text", "pct"}; empty text = idle)
+ACTIVITY = {"text": "", "pct": -1}
 
 
 # ------------------------------------------------------------------ X-Ray
@@ -307,27 +324,56 @@ def _unpacked_dir(path):
     return os.path.join(cache_dir(), "unpacked", key)
 
 
-class _WholeArchive:
-    """Solid 7z/rar: reading one file means unpacking the block from its start, and a level needs hundreds of files.
-    So the first read unpacks the whole archive into the cache in one pass; later reads come from disk."""
+# Sources nobody views here and that take most of the space of the build and prototype archives: a solid block is
+# unpacked without them unless the file asked for is one of them
+HEAVY_EXT = {".psd", ".mb", ".ma", ".max", ".mud", ".pdb", ".tif", ".tiff", ".avi", ".mov", ".zip", ".7z", ".rar"}
 
-    def _whole(self):
+
+class _BlockArchive:
+    """Solid 7z/rar. Reading a file means decoding its solid block from the start, and a model or a level needs
+    hundreds of files. So the first read of a file unpacks its whole block into the cache in one pass (without the
+    heavy sources, see HEAVY_EXT); later reads of that block come from disk. A 43 GB archive in 14 blocks is never
+    unpacked whole. Archives without block information (or not solid) are unpacked whole on the first read."""
+
+    def _cache(self):
+        return _unpacked_dir(self.path)
+
+    def _disk_path(self, e):
+        return os.path.join(self._cache(), *e.offset.replace("\\", "/").split("/"))
+
+    def _ensure(self, e):
         with self._xlock:
-            d = _unpacked_dir(self.path)
-            if not os.path.isfile(os.path.join(d, ".complete")):
-                shutil.rmtree(d, ignore_errors=True)
-                os.makedirs(d, exist_ok=True)
-                self._extract_all(d)
-                open(os.path.join(d, ".complete"), "w").close()
-            return d
+            p = self._disk_path(e)
+            if os.path.isfile(p) and os.path.getsize(p) == e.real:
+                return p
+            d = self._cache()
+            os.makedirs(d, exist_ok=True)
+            block = self._block_of.get(e.offset)
+            marker = os.path.join(d, f".block-{block}" if block is not None else ".complete")
+            if not os.path.isfile(marker):
+                group = [x for x in self.entries if self._block_of.get(x.offset) == block] if block is not None else list(self.entries)
+                todo = [x for x in group if x is e or os.path.splitext(x.path)[1] not in HEAVY_EXT]
+                self._check_space(d, sum(x.real for x in todo))
+                label = f"{self.name}: block {block + 1} of {self._nblocks}" if block is not None else self.name
+                self._extract(todo, d, label)
+                open(marker, "w").close()
+            if not os.path.isfile(p):   # a heavy source skipped by the block pass
+                self._check_space(d, e.real)
+                self._extract([e], d, self.name)
+            return p
+
+    def _check_space(self, d, need):
+        free = shutil.disk_usage(d).free
+        if need + (256 << 20) > free:
+            raise ArchiveError(f"{self.name}: unpacking needs {need / 2**30:.1f} GB, only {free / 2**30:.1f} GB free in {d}. "
+                               "Choose a cache folder on another drive (button «Cache…»).")
 
     def read(self, e):
-        p = os.path.join(self._whole(), *e.offset.replace("\\", "/").split("/"))
-        with open(p, "rb") as f:
+        with open(self._ensure(e), "rb") as f:
             return f.read()
 
 
-class SevenZipCli(_WholeArchive, Archive):
+class SevenZipCli(_BlockArchive, Archive):
     """7z, rar, self-extracting .exe and anything else 7-Zip opens, through the 7z executable."""
     kind = "7z"
 
@@ -340,19 +386,58 @@ class SevenZipCli(_WholeArchive, Archive):
         if r.returncode > 1:
             raise ArchiveError(f"{self.name}: {r.stderr.decode('utf-8', 'replace').strip() or '7z error'}")
         text = r.stdout.decode("utf-8", "replace").replace("\r", "")
-        body = text.split("----------\n", 1)[-1]
+        head, _, body = text.partition("----------\n")
+        solid = "Solid = +" in head
+        self._block_of = {}
         for block in body.split("\n\n"):
             d = dict(l.split(" = ", 1) for l in block.split("\n") if " = " in l)
             if "Path" not in d or d.get("Folder") == "+" or d.get("Attributes", "").startswith("D"):
                 continue
             self.entries.append(Entry(norm(d["Path"]), d["Path"], int(d.get("Size") or 0), int(d.get("Packed Size") or 0), "7z"))
-        self.info = {"layout": os.path.splitext(path)[1].lstrip(".").lower() or "7z", "files": len(self.entries)}
+            if solid and (d.get("Block") or "").isdigit():
+                self._block_of[d["Path"]] = int(d["Block"])
+        self._nblocks = len(set(self._block_of.values()))
+        self.info = {"layout": os.path.splitext(path)[1].lstrip(".").lower() or "7z", "files": len(self.entries),
+                     "blocks": self._nblocks}
         self._xlock = threading.Lock()
+        self._solid = solid
 
-    def _extract_all(self, dest):
-        r = _run([self._exe, "x", "-y", "-p", "-scsUTF-8", "-o" + dest, self.path])
-        if r.returncode > 1:
-            raise ArchiveError(r.stderr.decode("utf-8", "replace").strip() or "7z error")
+    def read(self, e):
+        if not self._solid:   # every file packed on its own: read it straight away
+            r = _run([self._exe, "e", "-so", "-p", self.path, e.offset])
+            if r.returncode > 1:
+                raise ArchiveError(r.stderr.decode("utf-8", "replace").strip() or "7z error")
+            return r.stdout
+        return _BlockArchive.read(self, e)
+
+    def _extract(self, entries, dest, label):
+        """One 7z pass over the listed files, its progress (-bsp1) goes to ACTIVITY."""
+        lst = os.path.join(tempfile.gettempdir(), f"suu_{os.getpid()}_{threading.get_ident()}.lst")
+        with open(lst, "w", encoding="utf-8") as f:
+            f.write("\n".join(x.offset for x in entries))
+        flags = 0x08000000 if os.name == "nt" else 0
+        ACTIVITY.update(text=label, pct=0)
+        try:
+            pr = subprocess.Popen([self._exe, "x", "-y", "-p", "-bsp1", "-bso0", "-scsUTF-8", "-o" + dest, self.path, "@" + lst],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
+            buf = b""
+            while True:
+                ch = pr.stdout.read(64)
+                if not ch:
+                    break
+                buf = (buf + ch)[-256:]
+                m = re.findall(rb"(\d+)%", buf)
+                if m:
+                    ACTIVITY["pct"] = int(m[-1])
+            err = pr.stderr.read()
+            if pr.wait() > 1:
+                raise ArchiveError(err.decode("utf-8", "replace").strip() or "7z error")
+        finally:
+            ACTIVITY.update(text="", pct=-1)
+            try:
+                os.remove(lst)
+            except OSError:
+                pass
 
     def extract_many(self, entries, dest):
         """Solid archives: one pass for many files (much faster than file by file)."""
@@ -365,26 +450,40 @@ class SevenZipCli(_WholeArchive, Archive):
             raise ArchiveError(r.stderr.decode("utf-8", "replace").strip() or "7z error")
 
 
-class Py7zArchive(_WholeArchive, Archive):
+class Py7zArchive(_BlockArchive, Archive):
     kind = "7z"
 
     def __init__(self, path):
         super().__init__(path)
         import py7zr
         self._py7zr = py7zr
+        self._block_of, order = {}, []
         with py7zr.SevenZipFile(path) as z:
-            for i in z.list():
-                if not i.is_directory:
-                    self.entries.append(Entry(norm(i.filename), i.filename, i.uncompressed, i.compressed or 0, "7z"))
-        self.info = {"layout": "7z", "files": len(self.entries)}
+            for f in z.files:
+                if f.is_directory:
+                    continue
+                self.entries.append(Entry(norm(f.filename), f.filename, f.uncompressed, f.compressed or 0, "7z"))
+                if not f.emptystream and f.folder is not None:
+                    if id(f.folder) not in order:
+                        order.append(id(f.folder))
+                    self._block_of[f.filename] = order.index(id(f.folder))
+        self._nblocks = len(order)
+        self.info = {"layout": "7z", "files": len(self.entries), "blocks": self._nblocks}
         self._xlock = threading.Lock()
 
-    def _extract_all(self, dest):
+    def extract_many(self, entries, dest):
+        """Unpacking a selection: one pass straight into the destination (no copy through the cache)."""
+        self._extract(entries, dest, self.name)
+
+    def _extract(self, entries, dest, label):
+        ACTIVITY.update(text=label, pct=-1)
         try:
             with self._py7zr.SevenZipFile(self.path) as z:
-                z.extractall(dest)
+                z.extract(path=dest, targets=[x.offset for x in entries])
         except self._py7zr.exceptions.UnsupportedCompressionMethodError as e:
             raise ArchiveError(f"{self.name}: this archive needs 7-Zip (7z.exe) installed: {e}") from None
+        finally:
+            ACTIVITY.update(text="", pct=-1)
 
 
 class RarArchive(Archive):
