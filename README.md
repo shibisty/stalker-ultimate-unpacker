@@ -1,175 +1,195 @@
 # S.T.A.L.K.E.R. Ultimate Unpacker
 
-Просмотрщик ресурсов и распаковщик для игр на движке X-Ray: один инструмент на всё — от билдов 2002 года до
-«Тени Чернобыля», «Чистого неба», «Зова Припяти» и модов. Подключаете папку игры (или бросаете её в окно) — и
-смотрите модели, текстуры, скрипты, конфиги и звук прямо из архивов, без предварительной распаковки. Нужное
-распаковывается кнопкой или перетаскиванием из дерева в проводник.
+**English** · [Русский](README.ru.md)
 
-Написан на Python и PyQt6. Интерфейс повторяет [Game Model Viewer](https://github.com/shibisty/gmv): тёмная и
-светлая темы, несколько языков. Форматы перенесены из читалки `@gmvjs/xray-v1` (TypeScript).
+A resource viewer and unpacker for games on the X-Ray engine: one tool for everything, from the 2002 builds to
+Shadow of Chernobyl, Clear Sky, Call of Pripyat and mods. Point it at a game folder (or drop the folder onto the
+window) and browse models, textures, scripts, configs and sound straight from the archives, with no unpacking
+first. Whatever you need is unpacked with a button or by dragging it from the tree into your file manager.
 
-![Стартовая страница](docs/screenshots/start.png)
+Written in Python and PyQt6. The interface follows [Game Model Viewer](https://github.com/shibisty/gmv): dark and
+light themes, several languages. The formats are ported from the `@gmvjs/xray-v1` reader (TypeScript).
 
-## Возможности
+![Start page](docs/screenshots/start.png)
 
-- **Папка игры одним деревом.** Все архивы подключаются в порядке движка: патчи поверх базовых архивов, файлы из
-  `gamedata` поверх архивов. В свойствах файла видно, из какого он архива и какой файл он заменяет.
-- **Архивы X-Ray:** `.db*` / `.xdb*` игр и модов (включая шифрованную таблицу файлов «Тени Чернобыля»), `.db` билдов
-  2006–2007 годов, `.xp*` билдов 2003–2005, `.xrp` билдов 2002–2003.
-- **Обычные архивы:** `.zip`, `.7z`, `.rar`. Любой архив раскрывается в дереве как папка, вложенные тоже: билд в
-  `.7z` → `gamedata.xrp` → файлы.
-- **Просмотр:**
-  - скрипты, LTX, XML, шейдеры — с подсветкой (QScintilla), кодировки Windows-1251 и UTF-8;
-  - текстуры DDS (DXT1/3/5, ATI1/ATI2, несжатые), TGA, BMP, PNG, JPG;
-  - звук OGG и WAV;
-  - модели OGF v4 с текстурами (OpenGL; вращение, масштаб, каркас; список текстур, костей, ссылок на анимации);
-  - уровни (`level` + `level.geom`) с текстурами: свободный полёт по уровню (W A S D + мышь), каркас;
-  - всё остальное — hex.
-- **Распаковка:** «Распаковать выбранное», «Распаковать всё», контекстное меню, перетаскивание файлов и папок из
-  дерева в проводник. Выбранный архив распаковывается в папку со своим именем.
-- **Перетаскивание в окно:** папка игры, архив или отдельный файл открываются сразу, игра определяется сама.
-- **Поиск** по всем файлам игры (слова через пробел).
-- **Темы и языки:** тёмная и светлая; русский, английский, украинский. Новый язык — новый файл в `suu/locales`.
+## Features
 
-| Модель | Текстура |
+- **A game folder as one tree.** All archives are mounted in the engine's order: patches over the base archives,
+  loose files from `gamedata` over the archives. The properties of a file show which archive it comes from and
+  which file it overrides.
+- **X-Ray archives:** `.db*` / `.xdb*` of the games and mods (including the encrypted file table of Shadow of
+  Chernobyl), `.db` of the 2006–2007 builds, `.xp*` of the 2003–2005 builds, `.xrp` of the 2002–2003 builds.
+- **General archives:** `.zip`, `.7z`, `.rar`. Any archive opens in the tree like a folder, nested ones too:
+  a build in a `.7z` → `gamedata.xrp` → files.
+- **Preview:**
+  - scripts, LTX, XML, shaders with syntax highlighting (QScintilla), Windows-1251 and UTF-8;
+  - DDS textures (DXT1/3/5, ATI1/ATI2, uncompressed), TGA, BMP, PNG, JPG;
+  - OGG and WAV sound;
+  - OGF v4 models with textures (OpenGL; rotate, zoom, wireframe; list of textures, bones, animation references);
+  - levels (`level` + `level.geom`) with textures: free flight through the level (W A S D + mouse), wireframe;
+  - everything else as hex.
+- **Unpacking:** "Unpack selected", "Unpack all", the context menu, dragging files and folders from the tree into
+  the file manager. A selected archive is unpacked into a folder with its name.
+- **Drop onto the window:** a game folder, an archive or a single file opens at once; the game is detected
+  automatically.
+- **Search** across all files of the game (words separated by spaces).
+- **Themes and languages:** dark and light; English, Russian, Ukrainian. A new language is a new file in
+  `suu/locales`.
+
+| Model | Texture |
 |---|---|
-| ![Модель OGF](docs/screenshots/model.png) | ![Текстура DDS](docs/screenshots/texture.png) |
+| ![OGF model](docs/screenshots/model.png) | ![DDS texture](docs/screenshots/texture.png) |
 
-| Скрипт | Светлая тема |
+| Script | Light theme |
 |---|---|
-| ![Скрипт](docs/screenshots/script.png) | ![Светлая тема](docs/screenshots/light-theme.png) |
+| ![Script](docs/screenshots/script.png) | ![Light theme](docs/screenshots/light-theme.png) |
 
-Уровень (`levels/mp_pool/level`, «Зов Припяти»):
+A level (`levels/mp_pool/level`, Call of Pripyat):
 
-![Уровень](docs/screenshots/level.png)
+![Level](docs/screenshots/level.png)
 
-Поиск по архиву билда 1230 (`gamedata.xrp`):
+Search in the archive of build 1230 (`gamedata.xrp`):
 
-![Поиск в архиве билда](docs/screenshots/build-search.png)
+![Search in a build archive](docs/screenshots/build-search.png)
 
-Скриншоты сняты автоматически в Qt на Linux без экрана, OpenGL — программный (Mesa); на Windows шрифты и значки будут системные.
+The screenshots were taken automatically in Qt on headless Linux with software OpenGL (Mesa), with the Russian
+interface; on Windows the fonts and icons are the system ones.
 
-## Установка и запуск
+## Installation and running
 
-Нужен Python 3.10 или новее.
+Python 3.10 or newer is required.
 
     run.bat
 
-При первом запуске `run.bat` создаёт `venv` и ставит зависимости. Вручную:
+On the first run `run.bat` creates a `venv` and installs the dependencies. By hand:
 
     pip install -r requirements.txt
-    python main.py [папка игры | архив | файл]
+    python main.py [game folder | archive | file]
 
-| Пакет | Зачем | Без него |
+| Package | What for | Without it |
 |---|---|---|
-| `PyQt6` | интерфейс | не запустится |
-| `numpy` | текстуры и модели | не запустится |
-| `PyQt6-QScintilla` | подсветка кода | простой текст без подсветки |
-| `lzallright` | быстрый LZO | LZO на чистом Python — медленно |
-| `py7zr`, `rarfile` | `.7z`, `.rar` | нужен установленный 7-Zip (`7z.exe`) |
+| `PyQt6` | interface | does not start |
+| `numpy` | textures and models | does not start |
+| `PyQt6-QScintilla` | syntax highlighting | plain text without highlighting |
+| `lzallright` | fast LZO | LZO in pure Python — slow |
+| `py7zr`, `rarfile` | `.7z`, `.rar` | an installed 7-Zip (`7z.exe`) is needed |
 
-Если установлен 7-Zip, `.7z` и `.rar` открываются через него — так быстрее на больших архивах.
+When 7-Zip is installed, `.7z` and `.rar` are opened through it, which is faster on large archives.
 
-## Сборка
+## Building
 
-Собранной программе Python не нужен. Сборка — PyInstaller, общий файл `packaging/stalker-unpacker.spec`; скрипты
-сами создают окружение `.venv-build` и ставят `requirements-build.txt`.
+The built program does not need Python. The build uses PyInstaller with one shared file,
+`packaging/stalker-unpacker.spec`; the scripts create the `.venv-build` environment and install
+`requirements-build.txt` themselves.
 
-| Платформа | Команда | Результат |
+| Platform | Command | Result |
 |---|---|---|
-| Windows | `.\scripts\build-windows.ps1` | `dist\StalkerUltimateUnpacker\` и `dist\StalkerUltimateUnpacker-<версия>-win64.zip` |
-| Microsoft Store | `.\scripts\build-store.ps1` | `dist-store\*.msix` и `*.msixupload` для Partner Center |
-| Linux | `scripts/build-linux.sh` | `dist/*.tar.gz`; `*.AppImage`, если в PATH есть `appimagetool` |
-| macOS | `scripts/build-macos.sh` | `dist/*.app` и `dist/*.dmg` |
+| Windows | `.\scripts\build-windows.ps1` | `dist\StalkerUltimateUnpacker\` and `dist\StalkerUltimateUnpacker-<version>-win64.zip` |
+| Microsoft Store | `.\scripts\build-store.ps1` | `dist-store\*.msix` and `*.msixupload` for Partner Center |
+| Linux | `scripts/build-linux.sh` | `dist/*.tar.gz`; `*.AppImage` when `appimagetool` is in PATH |
+| macOS | `scripts/build-macos.sh` | `dist/*.app` and `dist/*.dmg` |
 
-- **Microsoft Store.** Нужен Windows SDK (makeappx, makepri, signtool). Перед загрузкой впишите в
-  `packaging/msix/store.config.json` значения `identityName`, `publisher`, `publisherDisplayName` из Partner Center.
-  Проверить на своём компьютере: `.\scripts\build-store.ps1 -Sign -Install` (тестовый сертификат создаётся сам;
-  первый раз — от администратора), `-Wack` запускает App Certification Kit.
-- **macOS.** По умолчанию подпись ad hoc. Для распространения: `SIGN_IDENTITY="Developer ID Application: …"`,
-  для нотаризации ещё `NOTARY_PROFILE` (профиль `xcrun notarytool store-credentials`).
-- **GitHub Actions** (заготовка `packaging/github/build.yml`; скопируйте её в `.github/workflows/`) собирает Windows, Linux и macOS на каждый push и прикладывает
-  пакеты к запуску.
+- **Microsoft Store.** Needs the Windows SDK (makeappx, makepri, signtool). Before uploading, fill
+  `identityName`, `publisher` and `publisherDisplayName` in `packaging/msix/store.config.json` from Partner Center.
+  To test on your own PC: `.\scripts\build-store.ps1 -Sign -Install` (a test certificate is created automatically;
+  run as administrator the first time); `-Wack` runs the App Certification Kit.
+- **macOS.** Signed ad hoc by default. For distribution set `SIGN_IDENTITY="Developer ID Application: …"`, and
+  for notarization also `NOTARY_PROFILE` (a profile made with `xcrun notarytool store-credentials`).
+- **GitHub Actions.** The templates are in `packaging/github/`; copy both to `.github/workflows/`:
+  - `build.yml` builds Windows, Linux and macOS on every push and pull request and attaches the packages to the run;
+  - `release.yml` publishes a release from a tag (see below).
 
-Проверена только сборка под Linux (PyInstaller, собранная программа запускается и открывает папку игры).
-Скрипты для Windows, Store и macOS и сборка в GitHub Actions написаны, но не запускались.
+### Releasing
 
-## Что проверено
+1. Set the version in `suu/__init__.py` (`APP_VERSION`) and in `packaging/msix/store.config.json`.
+2. Commit and push a tag: `git tag v0.1.0 && git push origin v0.1.0`.
 
-Проверка — на настоящих файлах игр. Выборка для чтения: каждый ~40-й файл каждого архива, не больше 3 МБ.
+`release.yml` checks the tag against `APP_VERSION`, builds the three platforms and publishes a GitHub Release: a zip
+for Windows, a `tar.gz` and an AppImage for Linux, a `dmg` for macOS (Apple Silicon), `SHA256SUMS.txt` and release
+notes generated from the commits. A tag with a suffix (`v0.2.0-beta1`) is published as a pre-release. A manual run
+("Run workflow" with an existing tag) creates a draft. The Microsoft Store package is not part of the release: it is
+built locally.
 
-| Что | Результат |
+Only the Linux build has been run (PyInstaller; the built program starts and opens a game folder). The scripts for
+Windows, the Store and macOS and both GitHub Actions templates are written but have not been run.
+
+## What has been tested
+
+Testing was done on real game files. Read sample: about every 40th file of each archive, up to 3 MB.
+
+| What | Result |
 |---|---|
-| «Тень Чернобыля» 1.0 (RU) | 11 архивов, 27 127 файлов; таблицы расшифрованы ключом RU; выборка из 434 файлов прочитана, CRC сходится |
-| «Тень Чернобыля», Steam | 4 архива `gamedata.db*` + `mods/*.xdb0`, 3 103 файла; выборка из 118 файлов прочитана |
-| «Чистое небо», Steam | 34 архива (resources, levels, patches, localization, mp), 45 905 файлов; выборка из 1 139 файлов прочитана |
-| «Зов Припяти» | только распакованная `gamedata`: модель, текстура, скрипт, LTX, OGG |
-| Билд 2939 (2007) | `gamedata.db1`, открытая таблица билдов: 15 файлов |
-| Билд 1230 (2002) | `gamedata.xrp`: 1 798 файлов, LZHUF |
-| Модели OGF v4 | SoC: 396 из 396 (каждая 4-я); CS: 740 из 740 (каждая 4-я) |
-| Текстуры DDS | SoC: 210 из 210; CS: 136 из 136 (каждая 25-я) |
-| Уровни (`level` + `level.geom`, XRLC 14) | разобраны все 82: SoC 30, CS 30, CoP 22; пропущенных визуалов нет; текстуры найдены для всех материалов, кроме одного (CS, `stancia_2`) |
-| Распаковка папки | `gamedata/scripts`: SoC — 439 файлов, CS — 367 файлов, без ошибок |
-| `.zip` и `.7z` | архив с вложенным `.db`: список, чтение вложенного, распаковка |
-| Интерфейс | стартовая страница, дерево, все виды просмотра, темы, поиск — в Qt на Linux без экрана (Xvfb) |
-| OpenGL | модель и уровень `mp_pool` с текстурами — программный OpenGL (Mesa llvmpipe) |
+| Shadow of Chernobyl 1.0 (RU) | 11 archives, 27,127 files; tables decrypted with the RU key; a sample of 434 files read, CRCs match |
+| Shadow of Chernobyl, Steam | 4 `gamedata.db*` archives + `mods/*.xdb0`, 3,103 files; a sample of 118 files read |
+| Clear Sky, Steam | 34 archives (resources, levels, patches, localization, mp), 45,905 files; a sample of 1,139 files read |
+| Call of Pripyat | unpacked `gamedata` only: a model, a texture, a script, LTX, OGG |
+| Build 2939 (2007) | `gamedata.db1`, the open table of the builds: 15 files |
+| Build 1230 (2002) | `gamedata.xrp`: 1,798 files, LZHUF |
+| OGF v4 models | SoC: 396 of 396 (every 4th); CS: 740 of 740 (every 4th) |
+| DDS textures | SoC: 210 of 210; CS: 136 of 136 (every 25th) |
+| Levels (`level` + `level.geom`, XRLC 14) | all 82 parsed: SoC 30, CS 30, CoP 22; no visuals skipped; textures found for every material but one (CS, `stancia_2`) |
+| Unpacking a folder | `gamedata/scripts`: SoC — 439 files, CS — 367 files, no errors |
+| `.zip` and `.7z` | an archive with a nested `.db`: listing, reading the nested archive, unpacking |
+| Interface | start page, tree, every kind of preview, themes, search — in Qt on headless Linux (Xvfb) |
+| OpenGL | a model and the `mp_pool` level with textures — software OpenGL (Mesa llvmpipe) |
 
-### Не проверено
+### Not tested
 
-- Запуск на Windows, OpenGL на настоящей видеокарте, скорость на больших уровнях (3–4,5 млн треугольников).
-- Звук: проигрывание на машине с аудиоустройством.
-- Перетаскивание в окно и из дерева в проводник (в offscreen-режиме не проверить).
-- Архивы «Зова Припяти» (была только распакованная игра).
-- `.rar` и работа через `7z.exe`.
-- `.xp*` билдов 2003–2005 (разбор написан, образец не проверялся).
-- Lost Alpha, OLR, OGSR, IX-Ray, Anomaly (X-Ray Monolith), Enhanced Edition — образцов не было.
+- Running on Windows, OpenGL on a real graphics card, speed on big levels (3–4.5 million triangles).
+- Sound: playback on a machine with an audio device.
+- Dropping onto the window and dragging from the tree into the file manager (cannot be checked headless).
+- Call of Pripyat archives (only the unpacked game was available).
+- `.rar`, and working through `7z.exe`.
+- `.xp*` of the 2003–2005 builds (the parser is written, no sample was checked).
+- Lost Alpha, OLR, OGSR, IX-Ray, Anomaly (X-Ray Monolith), Enhanced Edition — no samples were available.
 
-## Известные ограничения
+## Known limitations
 
-- Модели — без скелета и анимаций. OGF старше v4 (билды до 2004 года) не читается.
-- Уровни: только статическая геометрия с основной текстурой. Нет травы (`level.details`), карт освещения, неба,
-  объектов из спавна; уровни билдов до 2005 года (один файл `level`, XRLC 12 и старше) не открываются.
-- Прозрачность (стёкла, вода, сетки) определяется по имени шейдера и текстуры — возможны ошибки.
-- Без OpenGL 2.1 модели рисуются программно (без текстур), уровни не показываются.
-- `.thm`, `.xr`, `.spawn`, `.omf`, `.object`, `.dm` пока показываются как hex.
-- `.xrp` (LZHUF на чистом Python) распаковывается медленно, около 1,7 МБ/с.
-- При перетаскивании из дерева файлы сначала извлекаются во временную папку — на больших папках будет пауза.
-- Файлы больше 256 МБ не открываются на просмотр (распаковать можно).
-- S.T.A.L.K.E.R. 2 (Unreal Engine 5) не поддерживается.
+- Models have no skeleton or animations. OGF older than v4 (builds before 2004) is not read.
+- Levels: static geometry with the base texture only. No grass (`level.details`), lightmaps, sky or spawned
+  objects; levels of the builds before 2005 (a single `level` file, XRLC 12 and older) do not open.
+- Transparency (glass, water, grates) is guessed from shader and texture names, so mistakes are possible.
+- Without OpenGL 2.1 models are drawn in software (no textures) and levels are not shown.
+- `.thm`, `.xr`, `.spawn`, `.omf`, `.object`, `.dm` are shown as hex for now.
+- `.xrp` (LZHUF in pure Python) unpacks slowly, about 1.7 MB/s.
+- Dragging from the tree first extracts the files into a temporary folder, so big folders cause a pause.
+- Files over 256 MB are not opened for preview (they can still be unpacked).
+- S.T.A.L.K.E.R. 2 (Unreal Engine 5) is not supported.
 
-## Устройство
+## Layout
 
-    main.py                 запуск
-    suu/core/archive.py     архивы X-Ray, zip, 7z, rar
-    suu/core/lzhuf.py       LZHUF (таблицы файлов, .xrp)
+    main.py                 entry point
+    suu/core/archive.py     X-Ray archives, zip, 7z, rar
+    suu/core/lzhuf.py       LZHUF (file tables, .xrp)
     suu/core/lzo.py         LZO1X
-    suu/core/crypt.py       шифр таблицы файлов «Тени Чернобыля»
-    suu/core/vfs.py         виртуальная файловая система: папка игры + архивы
-    suu/core/detect.py      определение игры
-    suu/core/unpack.py      распаковка
-    suu/core/dds.py         текстуры DDS
-    suu/core/ogf.py         модели OGF v4
-    suu/core/level.py       уровни: level + level.geom
-    suu/ui/glview.py        OpenGL: модели и уровни
-    suu/ui/                 окно, просмотр, темы, языки
-    suu/locales/*.json      переводы
-    packaging/              spec PyInstaller, значки, MSIX, .desktop
-    scripts/                сборка: Windows, Store, Linux, macOS
-    tools_coretest.py       проверка ядра: python tools_coretest.py . <папка игры или архив>…
+    suu/core/crypt.py       file-table cipher of Shadow of Chernobyl
+    suu/core/vfs.py         virtual file system: game folder + archives
+    suu/core/detect.py      game detection
+    suu/core/unpack.py      unpacking
+    suu/core/dds.py         DDS textures
+    suu/core/ogf.py         OGF v4 models
+    suu/core/level.py       levels: level + level.geom
+    suu/ui/glview.py        OpenGL: models and levels
+    suu/ui/                 window, previews, themes, languages
+    suu/locales/*.json      translations
+    packaging/              PyInstaller spec, icons, MSIX, .desktop, GitHub Actions templates
+    scripts/                builds: Windows, Store, Linux, macOS
+    tools_coretest.py       core check: python tools_coretest.py . <game folder or archive>…
 
-Разобранные таблицы архивов и вложенные архивы кэшируются в `%LOCALAPPDATA%\StalkerUltimateUnpacker`.
+Parsed archive tables and nested archives are cached in `%LOCALAPPDATA%\StalkerUltimateUnpacker`
+(`~/.cache/StalkerUltimateUnpacker` on Linux and macOS).
 
-Ключи шифра «Тени Чернобыля» — константы из открытых исходников X-Ray (`trivial_encryptor.h`).
+The keys of the Shadow of Chernobyl cipher are the constants from the open X-Ray sources (`trivial_encryptor.h`).
 
-## Планы
+## Roadmap
 
-1. Модели: скелет, анимации OMF; OGF v2/v3 билдов; `.object`, `.dm`.
-2. Уровни: трава, карты освещения, старые `level` билдов.
-3. `.thm`, `.xr`, `.spawn`, параметры звука из OGG-комментария.
-4. Быстрый LZHUF.
-5. Проверка на модах и Enhanced Edition.
+1. Models: skeleton, OMF animations; OGF v2/v3 of the builds; `.object`, `.dm`.
+2. Levels: grass, lightmaps, the old `level` files of the builds.
+3. `.thm`, `.xr`, `.spawn`, sound parameters from the OGG comment.
+4. Fast LZHUF.
+5. Testing on mods and the Enhanced Edition.
 6. S.T.A.L.K.E.R. 2: `.pak` / IoStore.
 
-## Благодарности
+## Credits
 
-Форматы — по открытым исходникам X-Ray и по читалке `@gmvjs/xray-v1`.
+The formats follow the open X-Ray sources and the `@gmvjs/xray-v1` reader.

@@ -57,7 +57,7 @@ if (-not $NoBuild) {
     if ($LASTEXITCODE -ne 0) { Fail "PyInstaller failed" }
 }
 if (-not (Test-Path (Join-Path $app "$name.exe"))) { Fail "$app\$name.exe not found" }
-Copy-Item (Join-Path $root "README.md") $app -Force
+Copy-Item (Join-Path $root "README.md"), (Join-Path $root "README.ru.md") $app -Force
 
 if (-not $NoZip) {
     Step "Zip"

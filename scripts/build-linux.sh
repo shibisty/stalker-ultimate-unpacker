@@ -22,7 +22,7 @@ if [[ "${1:-}" != "--no-build" ]]; then
   .venv-build/bin/python -m PyInstaller --noconfirm --clean --distpath dist --workpath build/pyinstaller packaging/stalker-unpacker.spec
 fi
 [[ -x "dist/$NAME/$NAME" ]] || { echo "ERROR: dist/$NAME/$NAME not found" >&2; exit 1; }
-cp README.md "dist/$NAME/"
+cp README.md README.ru.md "dist/$NAME/"
 
 echo "==> tar.gz"
 tar -C dist -czf "dist/$NAME-$VERSION-linux-$ARCH.tar.gz" "$NAME"

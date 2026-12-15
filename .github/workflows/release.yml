@@ -1,0 +1,93 @@
+# Copy this file to .github/workflows/release.yml (next to build.yml) to switch it on.
+#
+# Release: push a tag "v<version>" and the workflow builds Windows, Linux and macOS (build.yml),
+# then publishes a GitHub Release with the packages and SHA256SUMS.txt.
+#
+#   1. set APP_VERSION in suu/__init__.py (and "version" in packaging/msix/store.config.json)
+#   2. git commit, then:  git tag v0.1.0 && git push origin v0.1.0
+#
+# The tag must match APP_VERSION. A tag with a suffix (v0.2.0-beta1) makes a pre-release:
+# only the part before "-" is compared with APP_VERSION.
+# "Run workflow" by hand builds a draft release from an existing tag.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to release (v0.1.0)
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - id: v
+        name: Tag and APP_VERSION
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          version=$(sed -n 's/^APP_VERSION *= *"\(.*\)"/\1/p' suu/__init__.py)
+          base=${TAG#v}
+          base=${base%%-*}
+          if [ "$base" != "$version" ]; then
+            echo "::error::Tag $TAG does not match APP_VERSION $version in suu/__init__.py"
+            exit 1
+          fi
+          case "$TAG" in *-*) pre=true ;; *) pre=false ;; esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ needs.check.outputs.tag }}
+
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Checksums
+        working-directory: packages
+        run: |
+          ls -l
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.check.outputs.tag }}
+          PRERELEASE: ${{ needs.check.outputs.prerelease }}
+          DRAFT: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          flags=(--title "S.T.A.L.K.E.R. Ultimate Unpacker ${TAG#v}" --generate-notes --verify-tag)
+          [ "$PRERELEASE" = "true" ] && flags+=(--prerelease)
+          [ "$DRAFT" = "true" ] && flags+=(--draft)
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" packages/* --clobber
+          else
+            gh release create "$TAG" packages/* "${flags[@]}"
+          fi
