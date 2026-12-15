@@ -1056,9 +1056,10 @@ class MainWindow(QMainWindow):
             cache["assoc"] = materials.parse_associations(f.read().decode("cp1251", "replace")) if f else {}
             cache["thm"] = {}
         shx, assoc, thm = cache["shx"], cache["assoc"], cache["thm"]
-        note = ""
+        note, tnote, tsize = "", "", -1   # tnote: from the biggest terrain mesh (texture terrain\*), preferred
         for m in meshes:
             tex, shader = m["texture"].lower(), m["shader"].lower()
+            terr = tex.startswith(("terrain\\", "terrain/"))
             lm = m.get("lmap", "")
             if lm.lower().startswith("lmap#") and not res.node(lm) and res.node(lm + "_1"):
                 m["lmap"] = lm + "_1"
@@ -1073,12 +1074,16 @@ class MainWindow(QMainWindow):
             if info and info["layers"] and res.node((tex + "_mask").replace("\\", "/")):
                 m["layers"], m["mask"], m["dscale"] = info["layers"], tex + "_mask", scale
                 note = tr("prop.terrain_mask", s=f"{scale:g}")
+                if terr and len(m["idx"]) > tsize:
+                    tnote, tsize = note, len(m["idx"])
             elif info and info["detail"]:
                 m["detail"], m["dscale"] = info["detail"], scale
                 note = note or tr("prop.terrain_det", d=info["detail"], s=f"{scale:g}")
+                if terr and len(m["idx"]) > tsize:
+                    tnote, tsize = tr("prop.terrain_det", d=info["detail"], s=f"{scale:g}"), len(m["idx"])
             elif det:
                 m["detail"], m["dscale"] = det
-        return note
+        return tnote or note
 
     def _show_level(self, res):
         r, terrain, grass = res["r"], res["terrain"], res["grass"]

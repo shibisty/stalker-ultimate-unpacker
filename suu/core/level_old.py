@@ -51,7 +51,7 @@ def version_of(b):
             return None
         cid, size = struct.unpack_from("<II", b, p)
         if cid & 0x7FFFFFFF == 1 and size >= 4:
-            return struct.unpack_from("<I", b, p + 8)[0]
+            return struct.unpack_from("<H", b, p + 8)[0]   # u16 version, u16 quality
         if p + 8 + size > len(b) or size == 0 and cid == 0:
             return None
         p += 8 + size

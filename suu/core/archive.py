@@ -24,6 +24,9 @@ from . import crypt, lzhuf, lzo
 COMPRESSED = 0x80000000
 XRAY_RE = re.compile(r"\.(x?db[0-9a-z_]{0,12}|xrp|xp\d{0,2})$", re.I)   # .xp, .xp0 ... .xp10 (not .xprj)
 CONTAINER_RE = re.compile(r"\.(zip|7z|rar|pk3|pk4|001)$", re.I)
+# spare X-Ray archives a mod launcher copies over gamedata.db* (OLR configurator: _appdata_/configi/*.zzz):
+# browsable, but never mounted into the game - the engine does not read them
+SPARE_RE = re.compile(r"\.zzz$", re.I)
 
 
 class ArchiveError(Exception):
@@ -50,7 +53,7 @@ def is_container_name(name: str) -> bool:
 
 
 def is_archive_name(name: str) -> bool:
-    return is_xray_name(name) or is_container_name(name)
+    return is_xray_name(name) or is_container_name(name) or bool(SPARE_RE.search(name))
 
 
 _CACHE_ROOT = None

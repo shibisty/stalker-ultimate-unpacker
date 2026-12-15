@@ -38,6 +38,11 @@ light themes, several languages. The formats are ported from the `@gmvjs/xray-v1
   materials and textures, levels — the editor projects `project.xprj` (models, composites from the library, terrain
   `.terr`), single terrain cells, the Lua-table configs (`.material`, `.options`, `settings`…) as text. Open the
   leaked `.7z` itself or the unpacked `xr2-dsgn` folder; the game is detected.
+- **Oblivion Lost Remake 2.5:** all `gamedata.db*` archives of the mod (`.dbc1`, `.dbd96`, `.dbzfx`…) in the engine
+  order, levels with their own textures (`levels/<level>/terrain/`), the spare archives of the OLR configurator
+  (`_appdata_/configi/*.zzz` — grass, music, fonts, optics…) open as archives in the tree but are not mixed into the
+  game. OLR 3.0 grew out of 2.5 on the same Shadow of Chernobyl engine and keeps its archives in the same format, so
+  it should open the same way — not checked on 3.0 yet.
 - **Big solid archives without unpacking them whole:** reading a file unpacks only its solid block into the cache,
   without the heavy sources (`.psd`, `.mb`, `.tif`…); the free space is checked first, the cache can be moved to
   another drive and cleared (**Cache…** button). The 16.7 GB / 43 GB prototype archive: listed in 0.7 s, the first
@@ -78,6 +83,10 @@ S.T.A.L.K.E.R. 2 (2011 prototype): the army blockpost `a02_zone_entrance_army_bl
 | Level | Model |
 |---|---|
 | ![S.T.A.L.K.E.R. 2 (2011) level](docs/screenshots/s2-2011-level.png) | ![S.T.A.L.K.E.R. 2 (2011) model](docs/screenshots/s2-2011-model.png) |
+
+Oblivion Lost Remake 2.5: the Cordon (`lvl1_escape`) — terrain from the level's own folder, lightmaps, grass:
+
+![Oblivion Lost Remake 2.5, Cordon](docs/screenshots/olr-escape.png)
 
 Search in the archive of build 1230 (`gamedata.xrp`):
 
@@ -174,6 +183,7 @@ Testing was done on real game files. Read sample: about every 40th file of each 
 | S.T.A.L.K.E.R. 2 (2011), models | all 1,025 `.model` / `.skinned_model` parsed in 3.3 s; 975 have material settings; 399 distinct textures |
 | S.T.A.L.K.E.R. 2 (2011), levels | all 79 `project.xprj` parsed; the scenario levels: `a01_novice_mine` 2,125 models + 16 terrain cells (0.9 M triangles), `a02_zone_entrance_army_blockpost` 1,653 + 36 (1.0 M), `a03_bomb_shelter` 348 + 4; shown with textures |
 | S.T.A.L.K.E.R. 2 (2011), the `.7z` itself | 15,731 files, 14 solid blocks: listed in 0.7 s; first model 60 s (block 2 → 757 MB in the cache), next 2 ms; checked through `py7zr` |
+| Oblivion Lost Remake 2.5 | 18 archives, 41,349 files, mounted in 3.8 s, detected as OLR; all 3,943 OGF v4 models parsed; headers of all 10,193 DDS read, 4,460 random ones decoded; all 18 levels parsed (XRLC 14, 0.4–6.4 s each), grass on 14; all 31 configurator `.zzz` open; `lvl1_escape` shown in the GUI with textures, lighting and grass (2.9 M grass triangles) |
 | Interface | start page, tree, every kind of preview, themes, search — in Qt on headless Linux (Xvfb) |
 | Lighting, terrain, grass | `l01_escape` (SoC 1.0): 6 lightmaps, terrain with the mask and 4 detail textures, grass — 108,626 clumps (14% of the game density) |
 | OpenGL | a model, the `mp_pool` (CoP) and `l01_escape` (SoC) levels — software OpenGL (Mesa llvmpipe); `l01_escape` was opened on Windows by the user (before lighting was added) |
@@ -192,7 +202,8 @@ Testing was done on real game files. Read sample: about every 40th file of each 
 - The early-level lighting is checked by eye only on software OpenGL.
 - S.T.A.L.K.E.R. 2 (2011): opening the `.7z` through `7z.exe`, and the GUI with the full-size textures (the GUI was
   checked on a test set with the textures scaled down to 512 px).
-- Lost Alpha, OLR, OGSR, IX-Ray, Anomaly (X-Ray Monolith), Enhanced Edition — no samples were available.
+- Oblivion Lost Remake 3.0 — expected to work like 2.5, no copy to check.
+- Lost Alpha, OGSR, IX-Ray, Anomaly (X-Ray Monolith), Enhanced Edition — no samples were available.
 
 ## Known limitations
 
