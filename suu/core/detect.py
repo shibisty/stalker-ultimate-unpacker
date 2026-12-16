@@ -42,8 +42,9 @@ def detect_game(vfs):
             (has("exported/models") and has("sources/material_instances")):
         return pick("s2_2011")
     m = re.search(r"build[ _-]?(\d{3,4})", src.lower())
-    if "anomaly" in blob:
-        return pick("anomaly")
+    if "anomaly" in blob or has("bin/anomalydx11.exe") or has("bin/anomalydx9.exe"):
+        v = re.search(r"anomaly[ _-]?v?(\d+\.\d+(?:\.\d+)?)", blob)
+        return pick("anomaly", v.group(1) if v else "")
     # OGSR: a single monolithic bin_x64/xrEngine.exe (no xrCore.dll beside it); editions for SoC and for CoP
     if "ogsr" in blob or ("bin_x64/xrengine.exe" in blob and "bin_x64/xrcore.dll" not in blob):
         ed = "CoP" if re.search(r"cop.?edition", blob) else "SoC" if re.search(r"sh?oc.?edition", blob) else ""

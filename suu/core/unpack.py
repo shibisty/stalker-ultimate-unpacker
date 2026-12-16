@@ -38,6 +38,12 @@ def extract(files, dest, progress=None, cancelled=None):
     """Write the files under `dest`. Returns (written, errors). progress(done, total, name)."""
     errors, done = [], 0
     total = len(files)
+    groups = {}   # files of a solid 7z read through a table (Anomaly): ask for all of them, one pass cuts them out
+    for f, _rel in files:
+        if f.archive is not None and f.disk is None and hasattr(f.archive, "prefetch"):
+            groups.setdefault(id(f.archive), (f.archive, []))[1].append(f.entry)
+    for arc, entries in groups.values():
+        arc.prefetch(entries)
     # solid 7z/rar: all files of one archive in one pass
     batches = {}
     for f, rel in files:

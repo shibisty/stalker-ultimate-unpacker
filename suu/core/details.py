@@ -55,7 +55,7 @@ def parse_cform(cform):
     if ver < 2 or ver > 4 or stride < 12 or stride % 4 or 36 + nv * 12 + nt * stride > len(cform):
         raise DetailsError("level.cform: unknown format")
     V = np.frombuffer(cform, "<f4", nv * 3, 36).reshape(nv, 3)
-    T = np.frombuffer(cform, "<u4", nt * stride // 4, 36 + nv * 12).reshape(nt, stride // 4)[:, :3].astype(np.int64)
+    T = np.frombuffer(cform, "<u4", nt * stride // 4, 36 + nv * 12).reshape(nt, stride // 4)[:, :3]   # a view, no copy
     if len(T) and T.max() >= nv:
         raise DetailsError("level.cform: vertex index out of range")
     return V, T
@@ -95,7 +95,8 @@ def build(details, cform, budget=TRI_BUDGET, seed=0x12071980):
     c = _chunks(details)
     if 0 not in c or 1 not in c or 2 not in c or len(c[0]) < 24:
         raise DetailsError("level.details: no header, models or cells")
-    version, _n, offs_x, offs_z, size_x, size_z = struct.unpack_from("<6I", c[0], 0)
+    # offsets are signed: the grid of a level lying far on one side starts below zero (Anomaly, l11_hospital: -377)
+    version, _n, offs_x, offs_z, size_x, size_z = struct.unpack_from("<2I2i2I", c[0], 0)
     if version not in (2, 3):
         raise DetailsError(f"level.details version {version} is not supported")
     ncell = size_x * size_z
@@ -128,8 +129,8 @@ def build(details, cform, budget=TRI_BUDGET, seed=0x12071980):
 
     # ---- candidates: which model stands at every grid point
     P_obj, P_x, P_z, P_cell = [], [], [], []
-    for s in range(0, len(cells), 20000):
-        cc = cells[s:s + 20000]
+    for s in range(0, len(cells), 4000):     # (cells x 4 models x points) arrays: ~60 MB per chunk
+        cc = cells[s:s + 4000]
         n = len(cc)
         al = np.stack([(pal[cc] >> (4 * j)) & 15 for j in range(4)], 2) * (255 / 15)   # (n, 4 models, 4 corners)
         c01 = al[:, :, 0, None] * (1 - fx) + al[:, :, 1, None] * fx
@@ -157,36 +158,60 @@ def build(details, cform, budget=TRI_BUDGET, seed=0x12071980):
         m = rng.random(candidates) < keep
         obj, px, pz, pcell = obj[m], px[m], pz[m], pcell[m]
 
-    # ---- collision triangles per cell (cells with grass only), as CSR lists
-    tv = V[T]                                                # (nt, 3, 3)
-    x0 = np.floor(tv[:, :, 0].min(1) / SLOT).astype(np.int64) + offs_x
-    x1 = np.floor(tv[:, :, 0].max(1) / SLOT).astype(np.int64) + offs_x
-    z0 = np.floor(tv[:, :, 2].min(1) / SLOT).astype(np.int64) + offs_z
-    z1 = np.floor(tv[:, :, 2].max(1) / SLOT).astype(np.int64) + offs_z
-    x0, z0 = np.maximum(x0, 0), np.maximum(z0, 0)
-    x1, z1 = np.minimum(x1, size_x - 1), np.minimum(z1, size_z - 1)
-    nx, nz = x1 - x0 + 1, z1 - z0 + 1
-    good = (nx > 0) & (nz > 0) & (nx * nz <= 4096)
-    tid = np.nonzero(good)[0]
-    cnt = (nx * nz)[tid]
-    rep = np.repeat(np.arange(len(tid)), cnt)
-    k = np.arange(len(rep)) - np.repeat(np.cumsum(cnt) - cnt, cnt)
-    t_of = tid[rep]
-    pc = (z0[t_of] + k // nx[t_of]) * size_x + x0[t_of] + k % nx[t_of]
-    m = ok[pc]
-    t_of, pc = t_of[m], pc[m]
+    # ---- collision triangles per cell (cells with grass only), as CSR lists. In chunks of triangles, dropping walls
+    # (no area seen from above) and triangles outside grass cells at once: a 200 MB cform (Anomaly's Truck Cemetery,
+    # 8.8 M triangles) needed 3 GB done in one go
+    T_of, PC = [], []
+    for s0 in range(0, len(T), 1 << 20):
+        tv = V[T[s0:s0 + (1 << 20)]]                           # (n, 3, 3)
+        e1, e2 = tv[:, 1] - tv[:, 0], tv[:, 2] - tv[:, 0]
+        flat = np.abs(e1[:, 0] * e2[:, 2] - e2[:, 0] * e1[:, 2]) > 1e-6
+        x0 = np.floor(tv[:, :, 0].min(1) / SLOT).astype(np.int32) + offs_x
+        x1 = np.floor(tv[:, :, 0].max(1) / SLOT).astype(np.int32) + offs_x
+        z0 = np.floor(tv[:, :, 2].min(1) / SLOT).astype(np.int32) + offs_z
+        z1 = np.floor(tv[:, :, 2].max(1) / SLOT).astype(np.int32) + offs_z
+        del tv, e1, e2
+        x0, z0 = np.maximum(x0, 0), np.maximum(z0, 0)
+        x1, z1 = np.minimum(x1, size_x - 1), np.minimum(z1, size_z - 1)
+        nx, nz = x1 - x0 + 1, z1 - z0 + 1
+        tid = np.nonzero(flat & (nx > 0) & (nz > 0) & (nx * nz <= 4096))[0].astype(np.int32)
+        cnt = (nx * nz)[tid]
+        rep = np.repeat(np.arange(len(tid), dtype=np.int32), cnt)
+        k = np.arange(len(rep), dtype=np.int32) - np.repeat((np.cumsum(cnt) - cnt).astype(np.int32), cnt)
+        t_loc = tid[rep]
+        del rep
+        pc = (z0[t_loc] + k // nx[t_loc]) * size_x + x0[t_loc] + k % nx[t_loc]
+        m = ok[pc]
+        T_of.append(t_loc[m] + s0)
+        PC.append(pc[m].astype(np.int32))
+    t_of, pc = np.concatenate(T_of), np.concatenate(PC)
+    del T_of, PC
     order = np.argsort(pc, kind="stable")
     t_of, pc = t_of[order], pc[order]
+    del order
     start = np.searchsorted(pc, np.arange(ncell))
     count = np.searchsorted(pc, np.arange(ncell), "right") - start
+    del pc
+    # only the triangles that matter keep their geometry; t_of points into the compact arrays
+    used, t_of = np.unique(t_of, return_inverse=True)
+    t_of = t_of.astype(np.int32)
+    tv = V[T[used]]
+    del used
+    A, E1, E2 = tv[:, 0], tv[:, 1] - tv[:, 0], tv[:, 2] - tv[:, 0]
+    del tv
 
     # ---- height of every point: the highest triangle under it within the cell's height range
     py = np.full(len(obj), -1e9, np.float32)
-    A, E1, E2 = tv[:, 0], tv[:, 1] - tv[:, 0], tv[:, 2] - tv[:, 0]
     det_all = E1[:, 0] * E2[:, 2] - E2[:, 0] * E1[:, 2]
-    step = 200000
-    for s in range(0, len(obj), step):
-        e = min(len(obj), s + step)
+    # chunks of points sized by point x triangle pairs (a few million), not by points: dense collision has
+    # hundreds of triangles per cell
+    pairs = np.cumsum(count[pcell])
+    bounds = [0]
+    while bounds[-1] < len(obj):
+        base = pairs[bounds[-1] - 1] if bounds[-1] else 0
+        bounds.append(max(bounds[-1] + 1, int(np.searchsorted(pairs, base + 4_000_000, "right"))))
+    for s, e in zip(bounds, bounds[1:]):
+        e = min(e, len(obj))
         cn = count[pcell[s:e]]
         tot = int(cn.sum())
         if not tot:
@@ -202,6 +227,7 @@ def build(details, cform, budget=TRI_BUDGET, seed=0x12071980):
         y = A[tri, 1] + u * E1[tri, 1] + v * E2[tri, 1]
         inside = (u >= 0) & (v >= 0) & (u + v <= 1) & (y <= y_hi[pcell[pidx]] + 1e-3)
         np.maximum.at(py, pidx[inside], y[inside].astype(np.float32))
+    del A, E1, E2, det_all, t_of, start, count, pairs   # the collision is not needed any more
     m = py >= y_lo[pcell] - 0.01
     obj, px, py, pz = obj[m], px[m], py[m], pz[m]
 

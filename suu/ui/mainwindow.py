@@ -675,8 +675,12 @@ class MainWindow(QMainWindow):
         """An archive block being unpacked (reading from a solid .7z): shown on the loading page and the status bar."""
         a = ACTIVITY
         if not a["text"]:
+            if getattr(self, "_activity_shown", False):   # the pass is over: its line goes away
+                self._activity_shown = False
+                self.statusBar().clearMessage()
             return
         text = tr("load.unpacking", name=a["text"], pct=a["pct"]) if a["pct"] >= 0 else tr("load.unpacking0", name=a["text"])
+        self._activity_shown = True
         self.statusBar().showMessage(text)
         if self.views.currentWidget() is self.v_load:
             self.load_label.setText(text)
@@ -838,6 +842,7 @@ class MainWindow(QMainWindow):
         from ..core import level, level_old
         N = 6
         geom = (node.parent.children or {}).get("level.geom")
+        self.vfs.prefetch([c for c in (node.parent.children or {}).values() if not c.is_dir])   # the level's files in one pass
         stage(0, N, tr("load.reading", name="level"))
         data = node.read()
         ver = level_old.version_of(data)
@@ -870,6 +875,8 @@ class MainWindow(QMainWindow):
                     grass = str(e)
         stage(5, N, tr("load.vertices"))
         r["prep"] = GLView.prepare_scene(r["meshes"])
+        # every texture of the level asked for now: a solid 7z cuts them out while the geometry goes to the card
+        res.prefetch(sorted({t for c in r["prep"]["cpu"] for t in c["tex"] if t}))
         return {"kind": "level", "r": r, "res": res, "terrain": terrain, "grass": grass}
 
     def _xr2_index(self, root):
@@ -1040,6 +1047,8 @@ class MainWindow(QMainWindow):
             f = node_of(name)
             return f.read() if f is not None else None
         get.node = node_of
+        # all the textures of a scene asked for at once: a solid 7z cuts them out in one pass
+        get.prefetch = lambda names: vfs.prefetch([node_of(n) for n in names])
         return get
 
     def _find_up(self, node, rel):
@@ -1064,6 +1073,9 @@ class MainWindow(QMainWindow):
             cache["assoc"] = materials.parse_associations(f.read().decode("cp1251", "replace")) if f else {}
             cache["thm"] = {}
         shx, assoc, thm = cache["shx"], cache["assoc"], cache["thm"]
+        # the .thm of every surface asked for in one go (a solid 7z cuts them all out in one pass, not one each)
+        self.vfs.prefetch([res.node(t.replace("\\", "/"), ".thm") for t in {m["texture"].split(",")[0].strip()
+                                                                             for m in meshes if m.get("texture")} if t not in thm])
         note, tnote, tsize = "", "", -1   # tnote: from the biggest terrain mesh (texture terrain\*), preferred
         for m in meshes:
             tex, shader = m["texture"].lower(), m["shader"].lower()

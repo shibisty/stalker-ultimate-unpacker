@@ -215,7 +215,8 @@ class Node:
         elif self.is_archive:
             self.children = {}
             self.listed = True
-            arc = self.opened = open_archive(self.materialize())
+            arc = self.opened if self.opened is not None else open_archive(self.materialize())
+            self.opened = arc
             for e in arc.entries:
                 self.add_file(e.path, arc, e)
 
@@ -282,6 +283,9 @@ class VFS:
             v.archives.append(arc)
             for e in arc.entries:
                 v.root.add_file(e.path, arc, e)
+            from . import solid
+            if solid.should_mount(arc):   # a whole game in one solid 7z: its X-Ray archives mounted like on disk
+                v._mount_solid(solid.SolidGame(arc, progress))
         from .detect import detect_game
         v.game = detect_game(v)
         return v
@@ -332,6 +336,27 @@ class VFS:
             self.archives.append(arc)
             for e in arc.entries:
                 self.root.add_file(arc.prefix + e.path, arc, e)
+
+    def _mount_solid(self, game):
+        def order(a):
+            rel = a.container_entry.path.lower()
+            return ("patch" in rel, [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", rel)])
+        for arc in sorted(game.archives, key=order):
+            node = self.find(arc.container_entry.path)
+            if node is not None:
+                node.opened = arc       # expanding the .db in the tree uses the table already read
+            self.archives.append(arc)
+            for e in arc.entries:
+                self.root.add_file(arc.prefix + e.path, arc, e)
+
+    def prefetch(self, nodes):
+        """Tell archives that can batch slow reads (files of a solid 7z) what will be read next."""
+        groups = {}
+        for n in nodes:
+            if n is not None and not n.is_dir and n.archive is not None and n.disk is None and hasattr(n.archive, "prefetch"):
+                groups.setdefault(id(n.archive), (n.archive, []))[1].append(n.entry)
+        for arc, entries in groups.values():
+            arc.prefetch(entries)
 
     @staticmethod
     def _folder_archives(root):

@@ -38,6 +38,13 @@ light themes, several languages. The formats are ported from the `@gmvjs/xray-v1
   materials and textures, levels — the editor projects `project.xprj` (models, composites from the library, terrain
   `.terr`), single terrain cells, the Lua-table configs (`.material`, `.options`, `settings`…) as text. Open the
   leaked `.7z` itself or the unpacked `xr2-dsgn` folder; the game is detected.
+- **A whole game in one solid 7z, without room to unpack it** (`Anomaly-1.5.3-Full.7z`: 9.7 GB, 16 GB of `db/*.db0`
+  in one LZMA2 stream with no restart points). The archive opens as the game: one pass over the stream (minutes, once,
+  remembered) keeps only the file tables of the X-Ray archives inside and stores the small ones whole (configs,
+  scripts, models) while there is room; files of the big ones (textures, levels, sounds) are cut out of the stream on
+  demand and cached one by one. Requests are batched: a level with its lightmaps and every texture, or a whole
+  selection to unpack, costs one pass; reads coming in while a pass runs join it if their place is still ahead.
+  Works through `7z.exe` or `py7zr`. A file of the container itself is unpacked alone when its block does not fit.
 - **OGSR Engine (SoC and CoP editions):** recognised by its single `bin_x64/xrEngine.exe`, the edition by the folder
   name or by `gamedata/config` vs `configs`; `level.fog_vol` (DX11 volumetric fog) shown decoded as LTX — profile,
   position, size, obstacles; `level.puddles` as LTX.
@@ -104,6 +111,10 @@ Lost Alpha 1.3000 (2014): the Cordon `la01_escape` (terrain with the mask and 4 
 | Level | Model |
 |---|---|
 | ![Lost Alpha, Cordon](docs/screenshots/la-escape.png) | ![Lost Alpha, chimera](docs/screenshots/la-model.png) |
+
+Anomaly 1.5.3: the Cordon `l01_escape`:
+
+![Anomaly, Cordon](docs/screenshots/anomaly-escape.png)
 
 Lost Alpha Developer's Cut 1.4007: the antenna field of `la24_antennas`, a level added in DC:
 
@@ -211,6 +222,9 @@ Testing was done on real game files. Read sample: about every 40th file of each 
 | Lost Alpha 1.3000 (2014) | 11 archives (`gamedata.db0`…`.dba`, 15 GB), 49,121 files, mounted in 4.6 s, detected as LA; all 8,593 OGF v4 models parsed; headers of all 11,282 DDS read, 5,623 random ones decoded; all 89 levels that have a `level` file parsed (144 level folders: the rest are test maps without geometry), grass on 52; `la01_escape` shown in the GUI with the terrain mask, lighting and grass, a bandit and the chimera with textures |
 | Lost Alpha Developer's Cut 1.4007 | 57 archives (2 `gamedata.db*`, 47 folder archives in `gamedata`, 8 of 6 mods), 49,264 files, mounted in 2.1 s, detected as LA DC; all 8,087 OGF parsed; headers of all 11,837 DDS read, 5,432 random ones decoded (one, `ui/repair_wnd/self_repair_wnd.dds`, is 1,499 bytes short in the game itself — shown with the missing blocks empty); all 33 levels parsed, including the new `la23_oldroad` and `la24_antennas`; `la24_antennas` and a DC bandit shown in the GUI |
 | IX-Ray 1.6 r1.3.5 (x64, CoP) | the moddb package with the minimal `gamedata`: 1,285 files, no archives (they come from the CoP install); detected as IX-Ray, also by `bin` alone; a font, an `.svg`, `.hlsl` / `.hlsli`, `.lua`, `.ps1`, editor textures shown in the GUI; addons checked on a test set: `depends` order, `platforms/cs` over the root, another platform and a missing dependency skipped |
+| Anomaly 1.5.3, unpacked | 67 archives in `db/` (configs, levels, meshes, sounds, textures), 47,918 files, mounted in 5.5 s, detected as Anomaly 1.5.3; all 4,863 OGF parsed; headers of all 10,956 DDS read, 2,478 random ones decoded; all 34 levels parsed, grass on 25; all 34 `level.fog_vol` decoded; `l01_escape` shown in the GUI with the terrain mask, lightmaps and grass |
+| Grass on big collision | the Truck Cemetery of Anomaly (200 MB `level.cform`, 8.8 M triangles) needed 3 GB and did not finish on a 4 GB machine: triangles are now binned in chunks, walls and triangles outside grass cells dropped at once, indices kept in 32 bits — 1.3 GB at the peak, 6 s; the signed grid offset of `level.details` read right (Hospital: −377) |
+| Anomaly 1.5.3, the `.7z` itself | 95 files, 9.7 GB, the data in one LZMA2 block of 16 GB, 8.9 GB free on the drive: detected as Anomaly 1.5.3; streamed through `py7zr` at 50 MB/s; the first 7 archives (configs, scripts, spawns, files, levels, Jupiter) read in 10.7 s — 6 kept whole (27 MB), the Jupiter level as a table of 163 files; its `level`, `level.geom`, `level.details`, `level.cform` (220 MB) cut out in one pass in 12.3 s and parsed; 24 textures read in random order from 6 threads without asking ahead — 3 passes; a cached read 0.05 s. The whole first pass (≈5.5 min) and the GUI were checked on a test solid 7z built the same way from `.db` files (Cordon of Lost Alpha): opened as Anomaly, the level with 654 textures shown, 838 files unpacked in one pass with matching CRCs |
 | OGSR Engine 3.615 (CoP) and 3.613 (SoC), x64 | the release packages: 661 and 707 files, no archives (they come from the game); detected as OGSR · CoP / · SoC, also when put into a folder named after the game; every DDS decoded (4 of them BC7); `level.fog_vol` of `l04u_labx18` decoded (2 volumes, 6 obstacles each), `level.puddles` as text |
 | Progressive models (SWI) | the first slide only — the full detail, not every LOD drawn on top of each other: a LA bandit 4,875 triangles instead of 34,163 |
 | Oblivion Lost Remake 2.5 | 18 archives, 41,349 files, mounted in 3.8 s, detected as OLR; all 3,943 OGF v4 models parsed; headers of all 10,193 DDS read, 4,460 random ones decoded; all 18 levels parsed (XRLC 14, 0.4–6.4 s each), grass on 14; all 31 configurator `.zzz` open; `lvl1_escape` shown in the GUI with textures, lighting and grass (2.9 M grass triangles) |
@@ -233,7 +247,9 @@ Testing was done on real game files. Read sample: about every 40th file of each 
 - S.T.A.L.K.E.R. 2 (2011): opening the `.7z` through `7z.exe`, and the GUI with the full-size textures (the GUI was
   checked on a test set with the textures scaled down to 512 px).
 - Oblivion Lost Remake 3.0 — expected to work like 2.5, no copy to check.
-- IX-Ray and OGSR on a real game — their packages carry no game data; fog volumes are not drawn in the level view; Anomaly (X-Ray Monolith), Enhanced Edition — no samples were available.
+- Anomaly from the `.7z`: the full first pass over the real 16 GB stream and the GUI on it — the remote test machine ends a job
+  after 3 minutes (the unpacked Anomaly is checked in full, see above).
+- IX-Ray and OGSR on a real game — their packages carry no game data; fog volumes are not drawn in the level view; Enhanced Edition — no samples were available.
 
 ## Known limitations
 
@@ -274,6 +290,7 @@ Testing was done on real game files. Read sample: about every 40th file of each 
     suu/core/tga.py         TGA textures
     suu/core/xr2.py         S.T.A.L.K.E.R. 2 (2011), X-Ray 2.0: vfs snapshots, Lua configs, models, levels, terrain
     suu/core/bc7.py         BC7 textures (C through ctypes, Python fallback)
+    suu/core/solid.py       a game inside a solid 7z: tables in one pass, files cut out of the stream on demand
     suu/core/ogsr.py        OGSR level files: level.fog_vol
     suu/core/native/        C helpers (LZHUF, BC7), built by scripts/build_native.py
     suu/core/level.py       levels: level + level.geom

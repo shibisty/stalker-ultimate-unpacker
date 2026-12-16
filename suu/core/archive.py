@@ -197,6 +197,63 @@ class DiskOverlay(Archive):
             return f.read()
 
 
+def parse_xray_table(name, size, header, tab):
+    """The file table of an X-Ray archive -> (info, prefix, entries). header: text of chunk 0x29A or None;
+    tab: (chunk id, raw bytes) of chunk 1. Shared by archives on disk and those read from a solid 7z stream."""
+    cid, raw = tab
+    low = name.lower()
+    order = [parse_game, parse_build, parse_xp, parse_xrp]
+    if low.endswith(".xrp"):
+        order = [parse_xrp, parse_xp, parse_game, parse_build]
+    elif re.search(r"\.xp[0-9a-z]*$", low):
+        order = [parse_xp, parse_xrp, parse_game, parse_build]
+
+    def tables(t):
+        for fn in order:
+            try:
+                ent = fn(t, size)
+                if ent:
+                    return fn.__name__[6:], ent
+            except (ArchiveError, ValueError, struct.error, IndexError):
+                pass
+        return None
+
+    res, enc = None, None
+    if cid & COMPRESSED:
+        try:
+            res = tables(lzhuf.decompress(raw))
+        except ValueError:
+            res = None
+        if not res:
+            for kname, ts, es, it in crypt.KEYS:
+                try:
+                    dec = crypt.decode(raw[:64], ts, es, it)
+                    tsize = int.from_bytes(dec[:4], "little")
+                    if tsize < 16 or tsize > 64 * len(raw) + 1024:
+                        continue
+                    res = tables(lzhuf.decompress(crypt.decode(raw, ts, es, it)))
+                except ValueError:
+                    res = None
+                if res:
+                    enc = kname
+                    break
+    else:
+        res = tables(raw)
+    if not res:
+        raise ArchiveError(f"{name}: file table is damaged or encrypted with an unknown key")
+    layout, entries = res
+    info = {"layout": layout, "encrypted": enc or "", "files": len(entries)}
+    prefix = "gamedata/"
+    if header:
+        info["header"] = header.strip()
+        m = re.search(r"entry_point\s*=\s*\"?([^\"\r\n]+)", header)
+        if m:
+            ep = norm(re.sub(r"^\$fs_root\$", "", m.group(1).strip()))
+            if not ep.startswith("$"):
+                prefix = ep + "/" if ep else ""
+    return info, prefix, entries
+
+
 class XrayArchive(Archive):
     kind = "xray"
 
@@ -244,57 +301,7 @@ class XrayArchive(Archive):
                 p += 8 + size
         if not tab:
             raise ArchiveError(f"{self.name}: not an X-Ray archive (no file table)")
-        cid, raw = tab
-        low = self.name.lower()
-        order = [parse_game, parse_build, parse_xp, parse_xrp]
-        if low.endswith(".xrp"):
-            order = [parse_xrp, parse_xp, parse_game, parse_build]
-        elif re.search(r"\.xp[0-9a-z]*$", low):
-            order = [parse_xp, parse_xrp, parse_game, parse_build]
-
-        def tables(t):
-            for fn in order:
-                try:
-                    ent = fn(t, self.size)
-                    if ent:
-                        return fn.__name__[6:], ent
-                except (ArchiveError, ValueError, struct.error, IndexError):
-                    pass
-            return None
-
-        res, enc = None, None
-        if cid & COMPRESSED:
-            try:
-                res = tables(lzhuf.decompress(raw))
-            except ValueError:
-                res = None
-            if not res:
-                for kname, ts, es, it in crypt.KEYS:
-                    try:
-                        dec = crypt.decode(raw[:64], ts, es, it)
-                        size = int.from_bytes(dec[:4], "little")
-                        if size < 16 or size > 64 * len(raw) + 1024:
-                            continue
-                        res = tables(lzhuf.decompress(crypt.decode(raw, ts, es, it)))
-                    except ValueError:
-                        res = None
-                    if res:
-                        enc = kname
-                        break
-        else:
-            res = tables(raw)
-        if not res:
-            raise ArchiveError(f"{self.name}: file table is damaged or encrypted with an unknown key")
-        layout, self.entries = res
-        self.info = {"layout": layout, "encrypted": enc or "", "files": len(self.entries)}
-        self.prefix = "gamedata/"
-        if header:
-            self.info["header"] = header.strip()
-            m = re.search(r"entry_point\s*=\s*\"?([^\"\r\n]+)", header)
-            if m:
-                ep = norm(re.sub(r"^\$fs_root\$", "", m.group(1).strip()))
-                if not ep.startswith("$"):
-                    self.prefix = ep + "/" if ep else ""
+        self.info, self.prefix, self.entries = parse_xray_table(self.name, self.size, header, tab)
 
     def read(self, e):
         with self._lock:   # one file handle; unpacking runs outside the lock (texture threads)
@@ -363,6 +370,10 @@ def _unpacked_dir(path):
 HEAVY_EXT = {".psd", ".mb", ".ma", ".max", ".mud", ".pdb", ".tif", ".tiff", ".avi", ".mov", ".zip", ".7z", ".rar"}
 
 
+class StopStream(Exception):
+    """Raised by a stream sink to end a pass early."""
+
+
 class _BlockArchive:
     """Solid 7z/rar. Reading a file means decoding its solid block from the start, and a model or a level needs
     hundreds of files. So the first read of a file unpacks its whole block into the cache in one pass (without the
@@ -386,8 +397,15 @@ class _BlockArchive:
             marker = os.path.join(d, f".block-{block}" if block is not None else ".complete")
             if not os.path.isfile(marker):
                 group = [x for x in self.entries if self._block_of.get(x.offset) == block] if block is not None else list(self.entries)
-                todo = [x for x in group if x is e or os.path.splitext(x.path)[1] not in HEAVY_EXT]
-                self._check_space(d, sum(x.real for x in todo))
+                skip = getattr(self, "skip_in_block", ())   # X-Ray archives served by solid.SolidGame
+                todo = [x for x in group if x is e or (os.path.splitext(x.path)[1] not in HEAVY_EXT and x.offset not in skip)]
+                need = sum(x.real for x in todo)
+                if need + (256 << 20) > shutil.disk_usage(d).free:
+                    # the block does not fit (Anomaly: 16 GB in one block): this file alone, the pass skips the rest
+                    self._check_space(d, e.real)
+                    self._extract([e], d, self.name)
+                    return p
+                self._check_space(d, need)
                 label = f"{self.name}: block {block + 1} of {self._nblocks}" if block is not None else self.name
                 self._extract(todo, d, label)
                 open(marker, "w").close()
@@ -405,6 +423,23 @@ class _BlockArchive:
     def read(self, e):
         with open(self._ensure(e), "rb") as f:
             return f.read()
+
+    def block_positions(self):
+        """{entry path: (block, offset of the file inside its unpacked block)} - files follow each other in archive
+        order inside a block; used for the progress of passes that skip files."""
+        pos, acc = {}, {}
+        for e in self.entries:
+            b = self._block_of.get(e.offset)
+            if b is None:
+                continue
+            pos[e.offset] = (b, acc.get(b, 0))
+            acc[b] = acc.get(b, 0) + e.real
+        return pos
+
+    def stream(self, entries, sink):
+        """Decode the solid block(s) once and hand the listed files over piece by piece, in archive order:
+        sink(entry, bytes) - nothing is written to disk. sink may raise StopStream to end the pass."""
+        raise NotImplementedError
 
 
 class SevenZipCli(_BlockArchive, Archive):
@@ -443,6 +478,40 @@ class SevenZipCli(_BlockArchive, Archive):
                 raise ArchiveError(r.stderr.decode("utf-8", "replace").strip() or "7z error")
             return r.stdout
         return _BlockArchive.read(self, e)
+
+    def stream(self, entries, sink):
+        idx = {e.offset: i for i, e in enumerate(self.entries)}
+        todo = sorted((e for e in entries if e.real > 0), key=lambda e: idx.get(e.offset, 0))
+        if not todo:
+            return
+        lst = os.path.join(tempfile.gettempdir(), f"suu_{os.getpid()}_{threading.get_ident()}_s.lst")
+        with open(lst, "w", encoding="utf-8") as f:
+            f.write("\n".join(x.offset for x in todo))
+        flags = 0x08000000 if os.name == "nt" else 0
+        pr = subprocess.Popen([self._exe, "e", "-so", "-y", "-p", "-scsUTF-8", self.path, "@" + lst],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=flags)
+        try:
+            # 7z writes the listed files one after another in archive order; their sizes split the stream
+            for e in todo:
+                left = e.real
+                while left:
+                    ch = pr.stdout.read(min(left, 1 << 20))
+                    if not ch:
+                        raise ArchiveError(f"{self.name}: 7z stopped inside {e.path}")
+                    left -= len(ch)
+                    sink(e, ch)
+        except StopStream:
+            pass
+        finally:
+            try:
+                pr.kill()
+            except OSError:
+                pass
+            pr.wait()
+            try:
+                os.remove(lst)
+            except OSError:
+                pass
 
     def _extract(self, entries, dest, label):
         """One 7z pass over the listed files, its progress (-bsp1) goes to ACTIVITY."""
@@ -508,6 +577,46 @@ class Py7zArchive(_BlockArchive, Archive):
     def extract_many(self, entries, dest):
         """Unpacking a selection: one pass straight into the destination (no copy through the cache)."""
         self._extract(entries, dest, self.name)
+
+    def stream(self, entries, sink):
+        py7zr = self._py7zr
+        by = {e.offset: e for e in entries if e.real > 0}
+        if not by:
+            return
+
+        class Out(py7zr.Py7zIO):
+            def __init__(self, name):
+                self.e = by.get(name)
+                self.n = 0
+
+            def write(self, b):
+                if self.e is not None and b:
+                    sink(self.e, bytes(b))
+                self.n += len(b)
+                return len(b)
+
+            def read(self, size=None):
+                return b""
+
+            def seek(self, offset, whence=0):
+                return 0
+
+            def flush(self):
+                pass
+
+            def size(self):
+                return self.n
+
+        class Factory(py7zr.WriterFactory):
+            def create(self, filename):
+                return Out(filename)
+        try:
+            with py7zr.SevenZipFile(self.path) as z:
+                z.extract(targets=list(by), factory=Factory())
+        except StopStream:
+            pass
+        except py7zr.exceptions.UnsupportedCompressionMethodError as e:
+            raise ArchiveError(f"{self.name}: this archive needs 7-Zip (7z.exe) installed: {e}") from None
 
     def _extract(self, entries, dest, label):
         ACTIVITY.update(text=label, pct=-1)

@@ -404,6 +404,12 @@ class GLView(QOpenGLWidget):
                 return name, gen, (self.prepare_texture(data) if data else None)
             except Exception:  # noqa: BLE001 - a broken texture leaves the surface untextured
                 return name, gen, None
+        pre = getattr(res, "prefetch", None)
+        if pre:
+            try:
+                pre(names)
+            except Exception:  # noqa: BLE001 - only a speed-up
+                pass
         self._futures = [self._pool.submit(job, n) for n in names]
         self._pending = list(names)
         self._tex_total = len(names)
