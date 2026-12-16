@@ -3,6 +3,7 @@ Textures are taken through a resolver (name -> DDS bytes) and uploaded a few per
 import math
 import os
 import re
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -79,6 +80,16 @@ HIDE_RE = re.compile(r"(^|[\\/])(prop_fake|fake|sun_|nosun|black$|pfx_)|\$null|\
 DXT = {"DXT1": (QOpenGLTexture.TextureFormat.RGBA_DXT1, 8), "DXT3": (QOpenGLTexture.TextureFormat.RGBA_DXT3, 16),
        "DXT5": (QOpenGLTexture.TextureFormat.RGBA_DXT5, 16)}
 
+
+
+_K = Qt.Key
+# physical keys of the flight controls: W A S D Q E C
+FLY_SCAN_WIN = {0x11: _K.Key_W, 0x1E: _K.Key_A, 0x1F: _K.Key_S, 0x20: _K.Key_D, 0x10: _K.Key_Q, 0x12: _K.Key_E, 0x2E: _K.Key_C}
+FLY_SCAN_XKB = {25: _K.Key_W, 38: _K.Key_A, 39: _K.Key_S, 40: _K.Key_D, 24: _K.Key_Q, 26: _K.Key_E, 54: _K.Key_C}
+FLY_VK_MAC = {13: _K.Key_W, 0: _K.Key_A, 1: _K.Key_S, 2: _K.Key_D, 12: _K.Key_Q, 14: _K.Key_E, 8: _K.Key_C}
+# Qt has no key codes for Cyrillic letters: key() is the upper-case letter's code point (ЙЦУКЕН places of QWE.. ; Ukrainian І is on S)
+FLY_CYRILLIC = {ord(c): k for c, k in (("Ц", _K.Key_W), ("Ф", _K.Key_A), ("Ы", _K.Key_S), ("І", _K.Key_S), ("В", _K.Key_D),
+                                       ("Й", _K.Key_Q), ("У", _K.Key_E), ("С", _K.Key_C))}
 
 class GLView(QOpenGLWidget):
     def __init__(self):
@@ -571,19 +582,34 @@ class GLView(QOpenGLWidget):
             self.eye += self._dir() * (self.speed * (0.6 if up else -0.6))
         self.update()
 
+    @staticmethod
+    def fly_key(e):
+        """The flight keys by their place on the keyboard, not by the letter they type: W A S D Q E C work the same
+        with the Russian, Ukrainian or any other layout. Other keys (arrows, Space, Shift, Ctrl) as they are."""
+        K = Qt.Key
+        if sys.platform == "win32":
+            code, table = e.nativeScanCode() & 0xFF, FLY_SCAN_WIN
+        elif sys.platform == "darwin":
+            code, table = e.nativeVirtualKey(), FLY_VK_MAC
+        else:   # X11 and Wayland: evdev code + 8
+            code, table = e.nativeScanCode(), FLY_SCAN_XKB
+        if code and code in table:
+            return table[code]
+        return FLY_CYRILLIC.get(e.key(), e.key())   # no scan code (offscreen, remote desktop): the ЙЦУКЕН places
+
     def keyPressEvent(self, e):
         if e.key() in (Qt.Key.Key_Plus, Qt.Key.Key_Equal, Qt.Key.Key_Minus):
             self.bright = max(0.3, min(4.0, self.bright * (0.87 if e.key() == Qt.Key.Key_Minus else 1.15)))
             self.update()
         if self.mode == "fly" and not e.isAutoRepeat():
-            self._keys.add(e.key())
+            self._keys.add(self.fly_key(e))
             self._t = time.time()
             self._move.start()
         super().keyPressEvent(e)
 
     def keyReleaseEvent(self, e):
         if not e.isAutoRepeat():
-            self._keys.discard(e.key())
+            self._keys.discard(self.fly_key(e))
         super().keyReleaseEvent(e)
 
     def focusOutEvent(self, e):

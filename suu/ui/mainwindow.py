@@ -17,6 +17,7 @@ from ..core import unpack
 from ..core.archive import ACTIVITY, cache_dir, set_cache_dir
 from ..core.vfs import VFS
 from . import i18n, theme
+from .clamp import CardButton, ClampLabel
 from .i18n import tr
 try:
     from .glview import GLView
@@ -32,7 +33,7 @@ CARDS = [  # title, description key, badge key, id
     ("S.T.A.L.K.E.R.: Clear Sky", "game.cs", "", "cs"),
     ("S.T.A.L.K.E.R.: Call of Pripyat", "game.cop", "", "cop"),
     ("@game.builds_title", "game.builds", "badge.beta", "build"),
-    ("@game.mods_title", "game.mods", "badge.untested", "mods"),
+    ("@game.mods_title", "game.mods", "badge.beta", "mods"),   # Anomaly, Lost Alpha, LA DC, OLR checked in full
     ("S.T.A.L.K.E.R. Enhanced Edition", "game.ee", "badge.untested", "ee"),
     ("S.T.A.L.K.E.R. 2 (2011)", "game.s2_2011", "badge.beta", "s2_2011"),
     ("S.T.A.L.K.E.R. 2: Heart of Chornobyl", "game.s2", "badge.planned", "s2"),
@@ -103,6 +104,10 @@ class Tree(QTreeWidget):
         drag.setMimeData(mime)
         drag.exec(Qt.DropAction.CopyAction)
 
+
+
+class _Card(CardButton, QPushButton):
+    pass
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -244,27 +249,26 @@ class MainWindow(QMainWindow):
         self._fill_cards()
         return page
 
-    def _card(self, title, desc, badge="", last=False):
-        b = QPushButton()
+    def _card(self, title, desc, badge="", last=False, path=False):
+        b = _Card()
         b.setObjectName("card")
         b.setProperty("last", last)
         b.setCursor(Qt.CursorShape.PointingHandCursor)
-        b.setMinimumHeight(74)
+        b.setToolTip(f"<b>{html.escape(title)}</b><br>{html.escape(desc).replace(chr(10), '<br>')}")
         lay = QVBoxLayout(b)
         lay.setContentsMargins(12, 9, 12, 9)
-        lay.setSpacing(3)
+        lay.setSpacing(4)
         top = QHBoxLayout()
-        t = QLabel(f"<b>{html.escape(title)}</b>")
-        t.setWordWrap(True)
+        # always 2 lines for the title and 2 for the text: cards keep one height, longer text ends with an ellipsis
+        t = ClampLabel(title, 2, bold=True)
         top.addWidget(t, 1)
         if badge:
             bd = QLabel(badge)
             bd.setObjectName("badge")
             top.addWidget(bd, 0, Qt.AlignmentFlag.AlignTop)
         lay.addLayout(top)
-        d = QLabel(desc)
+        d = ClampLabel(desc, 2, rows=path)
         d.setProperty("muted", True)
-        d.setWordWrap(True)
         lay.addWidget(d)
         lay.addStretch(1)
         for w in (t, d):
@@ -302,7 +306,8 @@ class MainWindow(QMainWindow):
         rc = []
         for i, (path, game) in enumerate(recent[:8]):
             if match(path, game):
-                c = self._card(game or os.path.basename(path), path + (f"\n{tr('start.last')}" if i == 0 else ""), last=i == 0)
+                c = self._card(game or os.path.basename(path), path + (f"\n{tr('start.last')}" if i == 0 else ""), last=i == 0,
+                               path=True)
                 c.clicked.connect(lambda _=False, p=path: self.open_path(p))
                 rc.append(c)
         section(tr("start.recent"), rc)
