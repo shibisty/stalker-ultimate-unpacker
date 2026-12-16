@@ -145,5 +145,7 @@
  "cache.clear": "Clear",
  "cache.default": "Default",
  "cache.confirm": "Delete everything in the cache ({size})?",
- "prop.renamed": "Found by name"
+ "prop.renamed": "Found by name",
+ "prop.cut": "Damaged",
+ "prop.cut_val": "the file is {n} bytes short, the missing blocks are drawn empty"
 }

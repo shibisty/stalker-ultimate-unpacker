@@ -287,7 +287,7 @@ class ImageView(QWidget):
             from ..core import dds
             w, h, px, i = dds.decode(data)
             img = QImage(px, w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
-            return img, {"format": "DDS " + i["format"], "dims": f"{w} × {h}", "mips": i["mips"], "cube": i["cube"]}
+            return img, {"format": "DDS " + i["format"], "dims": f"{w} × {h}", "mips": i["mips"], "cube": i["cube"], "cut": i.get("cut", 0)}
         img = QImage.fromData(data)
         if img.isNull() and name.lower().endswith(".tga"):   # Qt refuses TGA without the 2.0 footer
             from ..core import tga

@@ -942,6 +942,8 @@ class MainWindow(QMainWindow):
             rows += [(tr("prop.format"), i.get("format", "")), (tr("prop.dims"), i.get("dims", ""))]
             if i.get("mips"):
                 rows.append((tr("prop.mips"), i["mips"]))
+            if i.get("cut"):
+                rows.append((tr("prop.cut"), tr("prop.cut_val", n=i["cut"])))
             if i.get("cube"):
                 rows.append(("", tr("prop.cube")))
             self.views.setCurrentWidget(self.v_image)

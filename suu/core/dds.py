@@ -91,8 +91,10 @@ def decode(data):
         bw, bh = (w + 3) // 4, (h + 3) // 4
         bs = 8 if fmt in ("DXT1", "ATI1", "BC4U") else 16
         need = bw * bh * bs
-        if len(buf) < need:
-            raise DdsError("file is cut")
+        if len(buf) < need:   # some tools write one block row / column short (LA DC ui textures): pad, do not fail
+            if len(buf) < need // 2:
+                raise DdsError("file is cut")
+            buf, i["cut"] = np.concatenate([buf, np.zeros(need - len(buf), np.uint8)]), need - len(buf)
         blk = buf[:need].reshape(-1, bs)
         if fmt == "DXT1":
             px = _color_block(blk, True)
@@ -117,7 +119,9 @@ def decode(data):
         bpp = i["bits"] // 8 if not i["pf_flags"] & 4 else 4
         need = w * h * bpp
         if len(buf) < need:
-            raise DdsError("file is cut")
+            if len(buf) < need // 2:
+                raise DdsError("file is cut")
+            buf, i["cut"] = np.concatenate([buf, np.zeros(need - len(buf), np.uint8)]), need - len(buf)
         raw = buf[:need].reshape(h, w, bpp)
         v = np.zeros((h, w), np.uint32)
         for k in range(bpp):

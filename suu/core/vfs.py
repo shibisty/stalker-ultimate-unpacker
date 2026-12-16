@@ -205,12 +205,14 @@ class VFS:
                 except OSError:
                     pass
         scan(root, 0)
+        found = [(p, None) for p in found]
+        found += self._folder_archives(root)
 
         def order(p):  # engine order: base archives, then patches; later ones override
             rel = os.path.relpath(p, root).lower()
             return ("patch" in rel, [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", rel)])
-        found.sort(key=order)
-        for i, p in enumerate(found):
+        found.sort(key=lambda f: order(f[0]))
+        for i, (p, prefix) in enumerate(found):
             if progress:
                 progress(i, len(found), os.path.basename(p))
             try:
@@ -218,9 +220,44 @@ class VFS:
             except (ArchiveError, OSError, ValueError) as e:
                 self.errors.append(str(e))
                 continue
+            if prefix is not None:
+                arc.prefix = prefix
             self.archives.append(arc)
             for e in arc.entries:
                 self.root.add_file(arc.prefix + e.path, arc, e)
+
+    @staticmethod
+    def _folder_archives(root):
+        """Lost Alpha DC: archives inside gamedata named after the folder they fill - gamedata/textures.db0 holds
+        gamedata/textures/..., gamedata/levels/la01_escape.db0 holds gamedata/levels/la01_escape/...
+        Returns [(path, prefix)]; an archive called gamedata.db* there keeps its own entry point."""
+        gd = None
+        try:
+            gd = next((it.path for it in os.scandir(root) if it.is_dir() and it.name.lower() == "gamedata"), None)
+        except OSError:
+            pass
+        if gd is None:
+            return []
+        out = []
+
+        def scan(d, rel, depth):
+            try:
+                items = sorted(os.scandir(d), key=lambda i: i.name.lower())
+            except OSError:
+                return
+            for it in items:
+                try:
+                    if it.is_dir():
+                        if depth < 2:
+                            scan(it.path, rel + it.name + "/", depth + 1)
+                    elif is_xray_name(it.name) and re.fullmatch(r"[^.]+\.db\d+", it.name, re.I):
+                        stem = it.name.rsplit(".", 1)[0]
+                        if stem.lower() != "gamedata":
+                            out.append((it.path, "gamedata/" + rel + stem + "/"))
+                except OSError:
+                    pass
+        scan(gd, "", 0)
+        return out
 
     def find(self, path):
         n = self.root

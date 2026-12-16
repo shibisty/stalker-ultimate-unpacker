@@ -48,8 +48,9 @@ def detect_game(vfs):
         return pick("ogsr")
     if "ixray" in blob or "ix-ray" in blob:
         return pick("ixray")
-    if "lost alpha" in blob or "lostalpha" in blob or "lost_alpha" in blob:
-        return pick("la")
+    if "lost alpha" in blob or "lostalpha" in blob or "lost_alpha" in blob or "ladc" in blob:
+        dc = re.search(r"lost.?alpha.?dc|\bladc|developer.?s.?cut", blob) or has("gamedata/levels.db0")
+        return pick("la", "Developer's Cut" if dc else "")
     if re.search(r"\bolr\b|oblivion.?lost.?remake", blob):
         return pick("olr")
     if any(n.endswith((".pak", ".utoc", ".ucas")) for n in names) or "stalker2" in blob:

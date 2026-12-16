@@ -5,7 +5,7 @@ import numpy as np
 
 from . import lzhuf
 
-HEADER, TEXTURE, VERTICES, INDICES, CHILDREN, S_BONE_NAMES, S_MOTIONS, S_USERDATA, S_DESC, S_MOTION_REFS0, S_MOTION_REFS1 = 1, 2, 3, 4, 9, 13, 14, 17, 18, 19, 24
+HEADER, TEXTURE, VERTICES, INDICES, SWIDATA, CHILDREN, S_BONE_NAMES, S_MOTIONS, S_USERDATA, S_DESC, S_MOTION_REFS0, S_MOTION_REFS1 = 1, 2, 3, 4, 6, 9, 13, 14, 17, 18, 19, 24
 TYPES = ["NORMAL", "HIERRARHY", "PROGRESSIVE", "SKELETON_ANIM", "SKELETON_GEOMDEF_PM", "SKELETON_GEOMDEF_ST", "LOD", "TREE_ST",
          "PARTICLE_EFFECT", "PARTICLE_GROUP", "SKELETON_RIGID", "TREE_PM"]
 # stride -> (position offset, normal offset, uv offset)
@@ -52,7 +52,14 @@ def _mesh(ch):
     raw = np.frombuffer(v, np.uint8, n * stride, 8).reshape(n, stride)
     f = lambda o, k: np.ascontiguousarray(raw[:, o:o + 4 * k]).view("<f4").reshape(n, k)  # noqa: E731
     ic = struct.unpack_from("<I", ib, 0)[0]
-    idx = np.frombuffer(ib, "<u2", ic, 4).astype(np.int32).reshape(-1, 3)
+    idx = np.frombuffer(ib, "<u2", ic, 4).astype(np.int32)
+    sw = ch.get(SWIDATA)
+    if sw is not None and len(sw) >= 28 and struct.unpack_from("<I", sw, 16)[0] > 0:
+        # progressive mesh: the index buffer holds every LOD one after another; the first slide is the full detail
+        off, ntri = struct.unpack_from("<IH", sw, 20)
+        if off + ntri * 3 <= len(idx) and ntri:
+            idx = idx[off:off + ntri * 3]
+    idx = idx[:len(idx) // 3 * 3].reshape(-1, 3)
     tex = shader = ""
     if TEXTURE in ch:
         tex, q = _cstr(ch[TEXTURE])
