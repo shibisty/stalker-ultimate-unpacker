@@ -5,5 +5,8 @@ if not exist venv (
   venv\Scripts\python -m pip install --upgrade pip
   venv\Scripts\python -m pip install -r requirements.txt
 )
-if not exist suu\core\native\lzhuf.dll venv\Scripts\python scripts\build_native.py --quiet
+set NEED_NATIVE=
+if not exist suu\core\native\lzhuf.dll set NEED_NATIVE=1
+if not exist suu\core\native\bcn.dll set NEED_NATIVE=1
+if defined NEED_NATIVE venv\Scripts\python scripts\build_native.py --quiet
 start "" venv\Scripts\pythonw.exe main.py %*

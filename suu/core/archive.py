@@ -166,6 +166,37 @@ class Archive:
         pass
 
 
+class DiskOverlay(Archive):
+    """Loose files of a folder mounted at another place of the game tree (IX-Ray addons: ixr_addons/<addon>/...
+    lands in gamedata/...). `files` = [(path inside the tree, file on disk)]; a later pair with the same path wins."""
+    kind = "folder"
+
+    def __init__(self, path, files, name=None):
+        super().__init__(path)
+        if name:
+            self.name = name
+        self._disk = []
+        seen = {}
+        for rel, disk in files:
+            try:
+                size = os.path.getsize(disk)
+            except OSError:
+                continue
+            key = rel.lower()
+            if key in seen:
+                self._disk[seen[key]] = disk
+                self.entries[seen[key]].real = self.entries[seen[key]].packed = size
+                continue
+            seen[key] = len(self._disk)
+            self._disk.append(disk)
+            self.entries.append(Entry(rel, len(self._disk) - 1, size, size, None))
+        self.info = {"layout": "folder", "files": len(self.entries)}
+
+    def read(self, e):
+        with open(self._disk[e.offset], "rb") as f:
+            return f.read()
+
+
 class XrayArchive(Archive):
     kind = "xray"
 

@@ -87,6 +87,12 @@ def decode(data):
     if w == 0 or h == 0 or w > 16384 or h > 16384:
         raise DdsError("bad size")
     buf = np.frombuffer(data, np.uint8, offset=off)
+    if fmt == "BC7":
+        from . import bc7
+        need = ((w + 3) // 4) * ((h + 3) // 4) * 16
+        if len(buf) < need:
+            raise DdsError("file is cut")
+        return w, h, np.ascontiguousarray(bc7.decode(buf, w, h)).tobytes(), i
     if fmt in ("DXT1", "DXT2", "DXT3", "DXT4", "DXT5", "ATI1", "ATI2", "BC4U", "BC5U"):
         bw, bh = (w + 3) // 4, (h + 3) // 4
         bs = 8 if fmt in ("DXT1", "ATI1", "BC4U") else 16

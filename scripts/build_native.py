@@ -1,6 +1,6 @@
 """Builds the native helpers (suu/core/native/*.c) for this machine: plain C libraries loaded with ctypes, so any
 compiler fits - gcc / clang (MinGW on Windows, Xcode tools on macOS) or MSVC cl. Without them the program uses the
-pure Python versions (slow LZHUF of the early builds).
+pure Python versions (slow LZHUF of the early builds, slow BC7 textures of DX11 mods).
 Usage: python scripts/build_native.py [--quiet]   (exit code 0 even when no compiler is found)"""
 import os
 import shutil
@@ -62,8 +62,8 @@ def main():
                 say(f"{f}: no C compiler found - the pure Python version will be used")
     if ok:
         sys.path.insert(0, ROOT)
-        from suu.core import lzhuf
-        say("LZHUF backend:", lzhuf.BACKEND)
+        from suu.core import bc7, lzhuf
+        say("LZHUF backend:", lzhuf.BACKEND, "· BC7 backend:", bc7.BACKEND)
     return 0
 
 

@@ -5,10 +5,113 @@ import os
 import re
 import threading
 
-from .archive import ArchiveError, cache_dir, is_archive_name, is_xray_name, open_archive
+from .archive import ArchiveError, DiskOverlay, cache_dir, is_archive_name, is_xray_name, open_archive
 
 _LIST_LOCK = threading.RLock()
-SKIP_SCAN = {"gamedata", "_appdata_", "appdata", "bin", "bins", "logs", "savedgames", "screenshots", "shaders_cache"}
+SKIP_SCAN = {"gamedata", "_appdata_", "_appdata_ixray_", "appdata", "bin", "bins", "logs", "savedgames", "screenshots", "shaders_cache"}
+
+
+def _yaml_list(v):
+    v = v.strip()
+    if v.startswith("[") and v.endswith("]"):
+        v = v[1:-1]
+    return [x.strip().strip("'\"") for x in v.split(",") if x.strip()]
+
+
+def read_addon_init(text):
+    """addon.init of IX-Ray (a tiny YAML): name, platform, depends, script. Lists inline ([a, b]) or as '- a' lines."""
+    out, key = {}, None
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        m = re.match(r"\s*-\s*(.+)$", line)
+        if m and key:
+            out.setdefault(key, []).append(m.group(1).strip().strip("'\""))
+            continue
+        m = re.match(r"\s*([A-Za-z_]+)\s*:\s*(.*)$", line)
+        if m:
+            key, val = m.group(1).lower(), m.group(2)
+            out[key] = _yaml_list(val) if key in ("platform", "depends") else val.strip().strip("'\"")
+    return out
+
+
+def ixray_platform(root):
+    """[general] Platform of gamedata/configs/engine_external.ltx (cop / cs / soc), as IX-Ray reads it."""
+    p = os.path.join(root, "gamedata", "configs", "engine_external.ltx")
+    try:
+        with open(p, "rb") as f:
+            text = f.read().decode("cp1251", "replace")
+    except OSError:
+        return "cop"
+    sec = ""
+    for line in text.splitlines():
+        line = line.split(";", 1)[0].strip()
+        if line.startswith("["):
+            sec = line.strip("[]").strip().lower()
+        elif sec == "general" and "=" in line:
+            k, v = (x.strip() for x in line.split("=", 1))
+            if k.lower() == "platform" and v:
+                return v.lower()
+    return "cop"
+
+
+def ixray_addons(root, errors=None):
+    """IX-Ray addons: every folder under ixr_addons with an addon.init lays its files over gamedata/,
+    platforms/<platform>/ of the addon after its root; addons mount after their `depends`, missing ones are skipped.
+    Archive addons (ixr_addons/*.db) are ordinary archives and come with the archive scan."""
+    base = os.path.join(root, "ixr_addons")
+    if not os.path.isdir(base):
+        return []
+    plat = ixray_platform(root)
+    found = []
+    for d, dirs, files in os.walk(base):
+        dirs.sort(key=str.lower)
+        if "addon.init" in (f.lower() for f in files):
+            init = next(f for f in files if f.lower() == "addon.init")
+            try:
+                with open(os.path.join(d, init), "rb") as f:
+                    meta = read_addon_init(f.read().decode("utf-8", "replace"))
+            except OSError:
+                meta = {}
+            plats = [p.lower() for p in meta.get("platform") or []]
+            if plats and plat not in plats:
+                continue
+            found.append({"dir": d, "name": meta.get("name") or os.path.basename(d), "depends": meta.get("depends") or []})
+    done, order, work = set(), [], list(found)
+    while work:
+        ready = [a for a in work if all(dep.lower() in done for dep in a["depends"])]
+        if not ready:
+            for a in work:
+                if errors is not None:
+                    errors.append(f"IX-Ray addon '{a['name']}' skipped: missing dependencies")
+            break
+        for a in ready:
+            order.append(a)
+            done.add(a["name"].lower())
+            work.remove(a)
+    out = []
+    for a in order:
+        files, pdir = [], os.path.join(a["dir"], "platforms")
+        for d, dirs, fs in os.walk(a["dir"]):
+            if os.path.normcase(d) == os.path.normcase(pdir):
+                dirs[:] = []
+                continue
+            dirs.sort(key=str.lower)
+            for f in sorted(fs, key=str.lower):
+                if f.lower() == "addon.init":
+                    continue
+                rel = os.path.relpath(os.path.join(d, f), a["dir"]).replace(os.sep, "/")
+                files.append((rel, os.path.join(d, f)))
+        pd = os.path.join(pdir, plat)
+        for d, dirs, fs in os.walk(pd):
+            dirs.sort(key=str.lower)
+            for f in sorted(fs, key=str.lower):
+                files.append((os.path.relpath(os.path.join(d, f), pd).replace(os.sep, "/"), os.path.join(d, f)))
+        arc = DiskOverlay(a["dir"], files, name="ixr_addons/" + a["name"])
+        arc.prefix = "gamedata/"
+        out.append(arc)
+    return out
 
 
 class Node:
@@ -225,6 +328,10 @@ class VFS:
             self.archives.append(arc)
             for e in arc.entries:
                 self.root.add_file(arc.prefix + e.path, arc, e)
+        for arc in ixray_addons(root, self.errors):   # IX-Ray: folder addons go over the archives
+            self.archives.append(arc)
+            for e in arc.entries:
+                self.root.add_file(arc.prefix + e.path, arc, e)
 
     @staticmethod
     def _folder_archives(root):
@@ -248,7 +355,9 @@ class VFS:
             for it in items:
                 try:
                     if it.is_dir():
-                        if depth < 2:
+                        # only gamedata/levels holds such archives (levels/<level>.db0); walking every folder
+                        # of an unpacked gamedata costs tens of seconds on Windows
+                        if depth == 0 and it.name.lower() == "levels":
                             scan(it.path, rel + it.name + "/", depth + 1)
                     elif is_xray_name(it.name) and re.fullmatch(r"[^.]+\.db\d+", it.name, re.I):
                         stem = it.name.rsplit(".", 1)[0]

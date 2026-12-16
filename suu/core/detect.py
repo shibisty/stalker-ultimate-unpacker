@@ -44,9 +44,13 @@ def detect_game(vfs):
     m = re.search(r"build[ _-]?(\d{3,4})", src.lower())
     if "anomaly" in blob:
         return pick("anomaly")
-    if "ogsr" in blob:
-        return pick("ogsr")
-    if "ixray" in blob or "ix-ray" in blob:
+    # OGSR: a single monolithic bin_x64/xrEngine.exe (no xrCore.dll beside it); editions for SoC and for CoP
+    if "ogsr" in blob or ("bin_x64/xrengine.exe" in blob and "bin_x64/xrcore.dll" not in blob):
+        ed = "CoP" if re.search(r"cop.?edition", blob) else "SoC" if re.search(r"sh?oc.?edition", blob) else ""
+        if not ed:
+            ed = "CoP" if has("gamedata/configs") else "SoC" if has("gamedata/config") else ""
+        return pick("ogsr", ed)
+    if "ixray" in blob or "ix-ray" in blob or "ixr_addons" in blob or "bin/xrabstractions.dll" in blob:
         return pick("ixray")
     if "lost alpha" in blob or "lostalpha" in blob or "lost_alpha" in blob or "ladc" in blob:
         dc = re.search(r"lost.?alpha.?dc|\bladc|developer.?s.?cut", blob) or has("gamedata/levels.db0")

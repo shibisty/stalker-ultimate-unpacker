@@ -17,11 +17,11 @@ try:
 except Exception:  # noqa: BLE001
     HAVE_SCI = False
 
-TEXT_EXT = {".ltx", ".xml", ".script", ".lua", ".txt", ".log", ".ini", ".cfg", ".ps", ".vs", ".gs", ".hs", ".ds", ".cs_", ".hlsl",
+TEXT_EXT = {".ltx", ".xml", ".script", ".lua", ".txt", ".log", ".ini", ".cfg", ".ps", ".vs", ".gs", ".hs", ".ds", ".cs_", ".hlsl", ".hlsli", ".ps1", ".yaml", ".yml", ".init", ".puddles", ".pl",
             ".h", ".s", ".seq", ".bat", ".cmd", ".zmd", ".json", ".md", ".csv", ".sh", ".lst", ".vdf", ".url", ".thm_", ".ogm", ".ppe_",
             ".scop", ".sform", ".dlg", ".err", ".fx", ".fxh", ".glsl", ".vert", ".frag", ".cpp", ".hpp", ".c", ".inl", ".py", ".ui",
             ".material", ".options", ".skeleton", ".library", ".effect", ".particle", ".xprj", ".single_sound_options", ".raw_options"}
-IMAGE_EXT = {".dds", ".tga", ".bmp", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".tif", ".tiff"}
+IMAGE_EXT = {".dds", ".tga", ".bmp", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".tif", ".tiff", ".svg", ".ttf", ".otf"}
 AUDIO_EXT = {".ogg", ".wav", ".mp3", ".flac", ".wma", ".m4a", ".opus"}
 MODEL_EXT = {".ogf", ".dm", ".model", ".skinned_model", ".terr"}
 
@@ -120,9 +120,9 @@ class TextView(QWidget):
             lexer = QsciLexerLua(self.ed)
         elif ext in (".xml", ".ui", ".dlg"):
             lexer = QsciLexerXML(self.ed)
-        elif ext in (".ltx", ".ini", ".cfg", ".vdf", ".url"):
+        elif ext in (".ltx", ".ini", ".cfg", ".vdf", ".url", ".puddles", ".fog_vol"):
             lexer = QsciLexerProperties(self.ed)
-        elif ext in (".ps", ".vs", ".gs", ".hs", ".ds", ".hlsl", ".h", ".s", ".fx", ".fxh", ".glsl", ".cpp", ".hpp", ".c", ".inl"):
+        elif ext in (".ps", ".vs", ".gs", ".hs", ".ds", ".hlsl", ".hlsli", ".h", ".s", ".fx", ".fxh", ".glsl", ".cpp", ".hpp", ".c", ".inl"):
             lexer = QsciLexerCPP(self.ed)
         else:
             lexer = None
@@ -288,6 +288,24 @@ class ImageView(QWidget):
             w, h, px, i = dds.decode(data)
             img = QImage(px, w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
             return img, {"format": "DDS " + i["format"], "dims": f"{w} × {h}", "mips": i["mips"], "cube": i["cube"], "cut": i.get("cut", 0)}
+        if name.lower().endswith((".ttf", ".otf")):
+            return ImageView.font_sample(data, name)
+        if name.lower().endswith(".svg") or data.lstrip()[:5] in (b"<svg ", b"<?xml") and b"<svg" in data[:2048]:
+            try:
+                from PyQt6.QtSvg import QSvgRenderer
+                r = QSvgRenderer(data)
+                if r.isValid():
+                    sz = r.defaultSize()
+                    w0, h0 = max(sz.width(), 1), max(sz.height(), 1)
+                    k = max(1.0, 512 / max(w0, h0))   # icons are 16-32 px: draw them big, vector stays sharp
+                    img = QImage(int(w0 * k), int(h0 * k), QImage.Format.Format_ARGB32_Premultiplied)
+                    img.fill(0)
+                    pt = QPainter(img)
+                    r.render(pt)
+                    pt.end()
+                    return img, {"format": "SVG", "dims": f"{w0} × {h0}"}
+            except ImportError:
+                pass
         img = QImage.fromData(data)
         if img.isNull() and name.lower().endswith(".tga"):   # Qt refuses TGA without the 2.0 footer
             from ..core import tga
@@ -296,6 +314,40 @@ class ImageView(QWidget):
         if img.isNull():
             raise ValueError("unknown image format")
         return img, {"format": os.path.splitext(name)[1][1:].upper(), "dims": f"{img.width()} × {img.height()}"}
+
+    @staticmethod
+    def font_sample(data, name):
+        """A font file as a sample sheet: family, Latin, Cyrillic, digits at several sizes."""
+        from PyQt6.QtGui import QFontDatabase
+        fid = QFontDatabase.addApplicationFontFromData(data)
+        fams = QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
+        if not fams:
+            raise ValueError("unknown font format")
+        try:
+            fam = fams[0]
+            lines = [(fam, 28), ("The quick brown fox jumps over the lazy dog", 22),
+                     ("Съешь же ещё этих мягких французских булок, да выпей чаю", 22),
+                     ("Ґанок, їжак, Євген — ІЇЄҐ іїєґ", 22), ("0123456789 !?.,:;()[]{}<>@#$%&*+-=/\\", 22)]
+            lines += [(f"{s} — S.T.A.L.K.E.R. Зона отчуждения", s) for s in (12, 16, 36, 56)]
+            w, pad = 1400, 24
+            h = pad * 2 + sum(int(s * 1.6) for _, s in lines)
+            img = QImage(w, h, QImage.Format.Format_ARGB32)
+            img.fill(QColor("#ffffff"))
+            pt = QPainter(img)
+            pt.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+            pt.setPen(QColor("#202020"))
+            y = pad
+            for text, s in lines:
+                f = QFont(fam)
+                f.setPixelSize(s)
+                pt.setFont(f)
+                y += int(s * 1.6)
+                pt.drawText(pad, y - int(s * 0.45), text)
+            pt.end()
+        finally:
+            QFontDatabase.removeApplicationFont(fid)
+        kind = "OpenType" if name.lower().endswith(".otf") or data[:4] == b"OTTO" else "TrueType"
+        return img, {"format": f"{kind} · {fam}", "dims": f"{w} × {h}"}
 
     def show_image(self, img, info):
         self._img = img

@@ -756,6 +756,12 @@ class MainWindow(QMainWindow):
         stage(0, 2, tr("load.reading", name=node.name))
         data = node.read()
         stage(1, 2, tr("load.parsing", name=node.name))
+        if node.name.lower().endswith(".fog_vol"):   # OGSR: binary fog volumes, shown decoded as LTX
+            try:
+                from ..core import ogsr
+                return {"kind": "text", "text": ogsr.fog_vol_text(data), "enc": tr("prop.decoded")}
+            except Exception as e:  # noqa: BLE001
+                return {"kind": "hex", "data": data, "note": str(e)}
         kind = kind_of(node.name, data[:4096])
         if kind == "image":
             try:

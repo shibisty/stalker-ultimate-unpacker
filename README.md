@@ -38,6 +38,18 @@ light themes, several languages. The formats are ported from the `@gmvjs/xray-v1
   materials and textures, levels — the editor projects `project.xprj` (models, composites from the library, terrain
   `.terr`), single terrain cells, the Lua-table configs (`.material`, `.options`, `settings`…) as text. Open the
   leaked `.7z` itself or the unpacked `xr2-dsgn` folder; the game is detected.
+- **OGSR Engine (SoC and CoP editions):** recognised by its single `bin_x64/xrEngine.exe`, the edition by the folder
+  name or by `gamedata/config` vs `configs`; `level.fog_vol` (DX11 volumetric fog) shown decoded as LTX — profile,
+  position, size, obstacles; `level.puddles` as LTX.
+- **BC7 textures** (DX10 header) of DX11 mods: decoded in C (`suu/core/native/bcn.c`, 1024 × 1024 in 0.01 s) or in
+  Python without a compiler (about 1 s); byte-for-byte the same as Pillow.
+- **IX-Ray:** archives are the Call of Pripyat ones (checked against the engine sources: same chunks, LZHUF, the
+  SoC table cipher is tried as well); folder addons `ixr_addons/<addon>/` with `addon.init` are laid over `gamedata`
+  the way the engine does it — in `depends` order, `platforms/<platform>/` after the addon root, the platform taken from
+  `gamedata/configs/engine_external.ltx`, addons of other platforms and with missing dependencies left out; the tree
+  shows which addon a file came from. IX-Ray put into a game folder is recognised by its `bin`. DX11 shaders
+  `.hlsl` / `.hlsli`, `.lua`, `.ps1`, `addon.init` as text; `.svg` icons drawn large; fonts `.ttf` / `.otf` as a
+  sample sheet (Latin, Cyrillic, Ukrainian letters, sizes).
 - **Lost Alpha 1.3000 and Developer's Cut:** the DC layout is read the way its engine does — every archive inside
   `gamedata` fills the folder of its name (`textures.db3` → `gamedata/textures/`, `levels/la01_escape.db0` →
   `gamedata/levels/la01_escape/`); `mods/*.xdb*` are mounted too, as the game does.
@@ -198,6 +210,8 @@ Testing was done on real game files. Read sample: about every 40th file of each 
 | S.T.A.L.K.E.R. 2 (2011), the `.7z` itself | 15,731 files, 14 solid blocks: listed in 0.7 s; first model 60 s (block 2 → 757 MB in the cache), next 2 ms; checked through `py7zr` |
 | Lost Alpha 1.3000 (2014) | 11 archives (`gamedata.db0`…`.dba`, 15 GB), 49,121 files, mounted in 4.6 s, detected as LA; all 8,593 OGF v4 models parsed; headers of all 11,282 DDS read, 5,623 random ones decoded; all 89 levels that have a `level` file parsed (144 level folders: the rest are test maps without geometry), grass on 52; `la01_escape` shown in the GUI with the terrain mask, lighting and grass, a bandit and the chimera with textures |
 | Lost Alpha Developer's Cut 1.4007 | 57 archives (2 `gamedata.db*`, 47 folder archives in `gamedata`, 8 of 6 mods), 49,264 files, mounted in 2.1 s, detected as LA DC; all 8,087 OGF parsed; headers of all 11,837 DDS read, 5,432 random ones decoded (one, `ui/repair_wnd/self_repair_wnd.dds`, is 1,499 bytes short in the game itself — shown with the missing blocks empty); all 33 levels parsed, including the new `la23_oldroad` and `la24_antennas`; `la24_antennas` and a DC bandit shown in the GUI |
+| IX-Ray 1.6 r1.3.5 (x64, CoP) | the moddb package with the minimal `gamedata`: 1,285 files, no archives (they come from the CoP install); detected as IX-Ray, also by `bin` alone; a font, an `.svg`, `.hlsl` / `.hlsli`, `.lua`, `.ps1`, editor textures shown in the GUI; addons checked on a test set: `depends` order, `platforms/cs` over the root, another platform and a missing dependency skipped |
+| OGSR Engine 3.615 (CoP) and 3.613 (SoC), x64 | the release packages: 661 and 707 files, no archives (they come from the game); detected as OGSR · CoP / · SoC, also when put into a folder named after the game; every DDS decoded (4 of them BC7); `level.fog_vol` of `l04u_labx18` decoded (2 volumes, 6 obstacles each), `level.puddles` as text |
 | Progressive models (SWI) | the first slide only — the full detail, not every LOD drawn on top of each other: a LA bandit 4,875 triangles instead of 34,163 |
 | Oblivion Lost Remake 2.5 | 18 archives, 41,349 files, mounted in 3.8 s, detected as OLR; all 3,943 OGF v4 models parsed; headers of all 10,193 DDS read, 4,460 random ones decoded; all 18 levels parsed (XRLC 14, 0.4–6.4 s each), grass on 14; all 31 configurator `.zzz` open; `lvl1_escape` shown in the GUI with textures, lighting and grass (2.9 M grass triangles) |
 | Interface | start page, tree, every kind of preview, themes, search — in Qt on headless Linux (Xvfb) |
@@ -219,7 +233,7 @@ Testing was done on real game files. Read sample: about every 40th file of each 
 - S.T.A.L.K.E.R. 2 (2011): opening the `.7z` through `7z.exe`, and the GUI with the full-size textures (the GUI was
   checked on a test set with the textures scaled down to 512 px).
 - Oblivion Lost Remake 3.0 — expected to work like 2.5, no copy to check.
-- OGSR, IX-Ray, Anomaly (X-Ray Monolith), Enhanced Edition — no samples were available.
+- IX-Ray and OGSR on a real game — their packages carry no game data; fog volumes are not drawn in the level view; Anomaly (X-Ray Monolith), Enhanced Edition — no samples were available.
 
 ## Known limitations
 
@@ -259,7 +273,9 @@ Testing was done on real game files. Read sample: about every 40th file of each 
     suu/core/level_old.py   levels of the early builds: XRLC 4-12
     suu/core/tga.py         TGA textures
     suu/core/xr2.py         S.T.A.L.K.E.R. 2 (2011), X-Ray 2.0: vfs snapshots, Lua configs, models, levels, terrain
-    suu/core/native/        C helpers (LZHUF), built by scripts/build_native.py
+    suu/core/bc7.py         BC7 textures (C through ctypes, Python fallback)
+    suu/core/ogsr.py        OGSR level files: level.fog_vol
+    suu/core/native/        C helpers (LZHUF, BC7), built by scripts/build_native.py
     suu/core/level.py       levels: level + level.geom
     suu/core/details.py     grass: level.details + level.cform, .dm
     suu/core/materials.py   detail textures and terrain layers: textures.ltx, .thm, shaders.xr
