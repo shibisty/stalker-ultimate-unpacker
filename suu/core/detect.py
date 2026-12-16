@@ -60,8 +60,13 @@ def detect_game(vfs):
         return pick("olr")
     if any(n.endswith((".pak", ".utoc", ".ucas")) for n in names) or "stalker2" in blob:
         return pick("s2")
-    if "enhanced" in blob:
-        return pick("ee")
+    # Enhanced Edition (2025, x64, DX12): fsgame_soc / _cs / _cop.ltx beside xrEngine.exe and the DLSS / FidelityFX
+    # libraries; its install folders end with " - EE"
+    ee_part = {"/fsgame_soc.ltx": "Shadow of Chornobyl", "/fsgame_cs.ltx": "Clear Sky", "/fsgame_cop.ltx": "Call of Prypiat"}
+    part = next((v for k, v in ee_part.items() if k in blob), "")
+    if "enhanced" in blob or re.search(r" - ee\b|_ee\b", src.lower()) or \
+            (part and "/xrengine.exe" in blob and ("/sl.dlss.dll" in blob or "/amd_fidelityfx_dx12.dll" in blob)):
+        return pick("ee", part)
     if m:
         return pick("build", m.group(1))
     if any(a.info.get("layout") in ("xrp", "xp", "build") for a in vfs.archives):

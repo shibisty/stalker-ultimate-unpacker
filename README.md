@@ -50,6 +50,13 @@ light themes, several languages. The formats are ported from the `@gmvjs/xray-v1
   position, size, obstacles; `level.puddles` as LTX.
 - **BC7 textures** (DX10 header) of DX11 mods: decoded in C (`suu/core/native/bcn.c`, 1024 × 1024 in 0.01 s) or in
   Python without a compiler (about 1 s); byte-for-byte the same as Pillow.
+- **Enhanced Edition (2025, x64, DX12) of all three games:** recognised with the part (Shadow of Chornobyl, Clear Sky,
+  Call of Prypiat) by `fsgame_soc` / `_cs` / `_cop.ltx` next to `xrEngine.exe` and the DLSS / FidelityFX libraries;
+  archives in `resources\` and `levels\` as in Call of Pripyat; BC7 sky and reflection cubes; volumetric fog
+  `level.fog_vol` decoded. Its compiled DX12 shaders (`shaders/r4_dx12/<shader>/<flags>`, 6,300+ files) are packed
+  and stay in hex.
+- **Videos** — the intro and dream films `.ogm` (Theora) and `.mp4` of the Enhanced Edition (4K H.264), also `.ogv`,
+  `.webm`, `.avi`, `.mkv`, `.bik`: played in the same player as sounds, the picture above the controls.
 - **IX-Ray:** archives are the Call of Pripyat ones (checked against the engine sources: same chunks, LZHUF, the
   SoC table cipher is tried as well); folder addons `ixr_addons/<addon>/` with `addon.init` are laid over `gamedata`
   the way the engine does it — in `depends` order, `platforms/<platform>/` after the addon root, the platform taken from
@@ -115,6 +122,10 @@ Lost Alpha 1.3000 (2014): the Cordon `la01_escape` (terrain with the mask and 4 
 Anomaly 1.5.3: the Cordon `l01_escape`:
 
 ![Anomaly, Cordon](docs/screenshots/anomaly-escape.png)
+
+Enhanced Edition, Call of Prypiat: Zaton:
+
+![Enhanced Edition, Zaton](docs/screenshots/ee-zaton.png)
 
 Lost Alpha Developer's Cut 1.4007: the antenna field of `la24_antennas`, a level added in DC:
 
@@ -221,6 +232,9 @@ Testing was done on real game files. Read sample: about every 40th file of each 
 | S.T.A.L.K.E.R. 2 (2011), the `.7z` itself | 15,731 files, 14 solid blocks: listed in 0.7 s; first model 60 s (block 2 → 757 MB in the cache), next 2 ms; checked through `py7zr` |
 | Lost Alpha 1.3000 (2014) | 11 archives (`gamedata.db0`…`.dba`, 15 GB), 49,121 files, mounted in 4.6 s, detected as LA; all 8,593 OGF v4 models parsed; headers of all 11,282 DDS read, 5,623 random ones decoded; all 89 levels that have a `level` file parsed (144 level folders: the rest are test maps without geometry), grass on 52; `la01_escape` shown in the GUI with the terrain mask, lighting and grass, a bandit and the chimera with textures |
 | Lost Alpha Developer's Cut 1.4007 | 57 archives (2 `gamedata.db*`, 47 folder archives in `gamedata`, 8 of 6 mods), 49,264 files, mounted in 2.1 s, detected as LA DC; all 8,087 OGF parsed; headers of all 11,837 DDS read, 5,432 random ones decoded (one, `ui/repair_wnd/self_repair_wnd.dds`, is 1,499 bytes short in the game itself — shown with the missing blocks empty); all 33 levels parsed, including the new `la23_oldroad` and `la24_antennas`; `la24_antennas` and a DC bandit shown in the GUI |
+| Enhanced Edition: Shadow of Chornobyl | 16 archives, 59,795 files, 5.7 s, detected as EE · Shadow of Chornobyl; all 1,341 OGF; headers of all 5,523 DDS (44 BC7 cubes), 2,534 random ones decoded; all 18 levels, grass on 13; films `.mp4` (3840 × 2160) and `.ogm` played with a picture |
+| Enhanced Edition: Clear Sky | 13 archives, 117,948 files, 11.2 s, EE · Clear Sky; all 1,064 OGF; all 3,386 DDS headers (26 BC7), 1,284 decoded; all 14 levels, grass on 14; all 14 `level.fog_vol` |
+| Enhanced Edition: Call of Prypiat | 13 archives, 44,981 files, 3.9 s, EE · Call of Prypiat; all 1,028 OGF; all 3,701 DDS headers (27 BC7), 898 decoded; all 5 levels; all 5 `level.fog_vol`; Zaton shown in the GUI with the terrain mask, lightmaps and grass |
 | IX-Ray 1.6 r1.3.5 (x64, CoP) | the moddb package with the minimal `gamedata`: 1,285 files, no archives (they come from the CoP install); detected as IX-Ray, also by `bin` alone; a font, an `.svg`, `.hlsl` / `.hlsli`, `.lua`, `.ps1`, editor textures shown in the GUI; addons checked on a test set: `depends` order, `platforms/cs` over the root, another platform and a missing dependency skipped |
 | Anomaly 1.5.3, unpacked | 67 archives in `db/` (configs, levels, meshes, sounds, textures), 47,918 files, mounted in 5.5 s, detected as Anomaly 1.5.3; all 4,863 OGF parsed; headers of all 10,956 DDS read, 2,478 random ones decoded; all 34 levels parsed, grass on 25; all 34 `level.fog_vol` decoded; `l01_escape` shown in the GUI with the terrain mask, lightmaps and grass |
 | Grass on big collision | the Truck Cemetery of Anomaly (200 MB `level.cform`, 8.8 M triangles) needed 3 GB and did not finish on a 4 GB machine: triangles are now binned in chunks, walls and triangles outside grass cells dropped at once, indices kept in 32 bits — 1.3 GB at the peak, 6 s; the signed grid offset of `level.details` read right (Hospital: −377) |
@@ -249,7 +263,7 @@ Testing was done on real game files. Read sample: about every 40th file of each 
 - Oblivion Lost Remake 3.0 — expected to work like 2.5, no copy to check.
 - Anomaly from the `.7z`: the full first pass over the real 16 GB stream and the GUI on it — the remote test machine ends a job
   after 3 minutes (the unpacked Anomaly is checked in full, see above).
-- IX-Ray and OGSR on a real game — their packages carry no game data; fog volumes are not drawn in the level view; Enhanced Edition — no samples were available.
+- IX-Ray and OGSR on a real game — their packages carry no game data; fog volumes are not drawn in the level view.
 
 ## Known limitations
 
@@ -315,11 +329,10 @@ The keys of the Shadow of Chernobyl cipher are the constants from the open X-Ray
 2. Export to Blender: levels of every kind — the builds, the released games, Survarium and Metro.
 3. Models: animations (OMF, the builds' motions), `.object`; levels: sky, spawned objects.
 4. `.thm`, `.xr`, `.spawn`, sound parameters from the OGG comment.
-5. Testing on mods and the Enhanced Edition.
-6. S.T.A.L.K.E.R. 2 (2011): animations `.clip`, SpeedTree trees, terrain blending, lights.
-7. Survarium (Vostok Engine).
-8. 4A Engine: Metro 2033 – Metro Exodus.
-9. S.T.A.L.K.E.R. 2: Heart of Chornobyl (Unreal Engine 5: `.pak` / IoStore).
+5. S.T.A.L.K.E.R. 2 (2011): animations `.clip`, SpeedTree trees, terrain blending, lights.
+6. Survarium (Vostok Engine).
+7. 4A Engine: Metro 2033 – Metro Exodus.
+8. S.T.A.L.K.E.R. 2: Heart of Chornobyl (Unreal Engine 5: `.pak` / IoStore).
 
 ## Credits
 

@@ -34,7 +34,7 @@ CARDS = [  # title, description key, badge key, id
     ("S.T.A.L.K.E.R.: Call of Pripyat", "game.cop", "", "cop"),
     ("@game.builds_title", "game.builds", "badge.beta", "build"),
     ("@game.mods_title", "game.mods", "badge.beta", "mods"),   # Anomaly, Lost Alpha, LA DC, OLR checked in full
-    ("S.T.A.L.K.E.R. Enhanced Edition", "game.ee", "badge.untested", "ee"),
+    ("S.T.A.L.K.E.R. Enhanced Edition", "game.ee", "badge.beta", "ee"),   # SoC, CS, CoP EE checked in full
     ("S.T.A.L.K.E.R. 2 (2011)", "game.s2_2011", "badge.beta", "s2_2011"),
     ("S.T.A.L.K.E.R. 2: Heart of Chornobyl", "game.s2", "badge.planned", "s2"),
     ("@game.any_title", "game.any", "", "any"),

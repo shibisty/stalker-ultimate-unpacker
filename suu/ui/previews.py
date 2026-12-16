@@ -6,7 +6,8 @@ import tempfile
 import numpy as np
 from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl
 from PyQt6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPen, QPixmap, QPolygonF
-from PyQt6.QtWidgets import (QCheckBox, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QSlider, QVBoxLayout, QWidget)
+from PyQt6.QtWidgets import (QCheckBox, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QSizePolicy, QSlider, QVBoxLayout,
+                             QWidget)
 
 from . import theme
 from .i18n import tr
@@ -18,11 +19,13 @@ except Exception:  # noqa: BLE001
     HAVE_SCI = False
 
 TEXT_EXT = {".ltx", ".xml", ".script", ".lua", ".txt", ".log", ".ini", ".cfg", ".ps", ".vs", ".gs", ".hs", ".ds", ".cs_", ".hlsl", ".hlsli", ".ps1", ".yaml", ".yml", ".init", ".puddles", ".pl",
-            ".h", ".s", ".seq", ".bat", ".cmd", ".zmd", ".json", ".md", ".csv", ".sh", ".lst", ".vdf", ".url", ".thm_", ".ogm", ".ppe_",
+            ".h", ".s", ".seq", ".bat", ".cmd", ".zmd", ".json", ".md", ".csv", ".sh", ".lst", ".vdf", ".url", ".thm_", ".ppe_",
             ".scop", ".sform", ".dlg", ".err", ".fx", ".fxh", ".glsl", ".vert", ".frag", ".cpp", ".hpp", ".c", ".inl", ".py", ".ui",
             ".material", ".options", ".skeleton", ".library", ".effect", ".particle", ".xprj", ".single_sound_options", ".raw_options"}
 IMAGE_EXT = {".dds", ".tga", ".bmp", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".tif", ".tiff", ".svg", ".ttf", ".otf"}
 AUDIO_EXT = {".ogg", ".wav", ".mp3", ".flac", ".wma", ".m4a", ".opus"}
+# videos: intro and dream films (.ogm in the games, .mp4 next to them in the Enhanced Edition), played by AudioView
+VIDEO_EXT = {".mp4", ".ogm", ".ogv", ".webm", ".avi", ".mkv", ".mov", ".wmv", ".bik", ".m4v"}
 MODEL_EXT = {".ogf", ".dm", ".model", ".skinned_model", ".terr"}
 
 
@@ -59,7 +62,7 @@ def kind_of(name, head):
     ext = os.path.splitext(name)[1].lower()
     if ext in IMAGE_EXT:
         return "image"
-    if ext in AUDIO_EXT:
+    if ext in AUDIO_EXT or ext in VIDEO_EXT:
         return "audio"
     if ext in MODEL_EXT:
         return "model"
@@ -374,7 +377,10 @@ class AudioView(QWidget):
         self._tmp = None
         self.player = None
         lay = QVBoxLayout(self)
-        lay.addStretch(1)
+        self.video = None          # a QVideoWidget, shown only while the file has a picture
+        self._top = QWidget()
+        self._top.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        lay.addWidget(self._top, 1)
         self.title = QLabel("")
         self.title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.title.setObjectName("fileTitle")
@@ -408,7 +414,9 @@ class AudioView(QWidget):
         self.err.setProperty("muted", True)
         self.err.setWordWrap(True)
         lay.addWidget(self.err)
-        lay.addStretch(2)
+        self._bottom = QWidget()
+        self._bottom.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        lay.addWidget(self._bottom, 2)
         try:
             from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
             self.player = QMediaPlayer(self)
@@ -421,6 +429,24 @@ class AudioView(QWidget):
             self.player.errorOccurred.connect(lambda _e, s: self.err.setText(s))
         except Exception as e:  # noqa: BLE001
             self.err.setText(str(e))
+        if self.player is not None:
+            try:
+                from PyQt6.QtMultimediaWidgets import QVideoWidget
+                self.video = QVideoWidget(self)
+                self.video.setMinimumHeight(240)
+                self.video.hide()
+                lay.insertWidget(1, self.video, 6)
+                self.player.setVideoOutput(self.video)
+                self.player.hasVideoChanged.connect(self._has_video)
+            except Exception:  # noqa: BLE001 - no QtMultimediaWidgets: sound only
+                self.video = None
+
+    def _has_video(self, yes):
+        """A film takes the page; for sound the controls stay in the middle."""
+        if self.video is not None:
+            self.video.setVisible(yes)
+            self._top.setVisible(not yes)
+            self._bottom.setVisible(not yes)
 
     @staticmethod
     def _fmt(ms):
@@ -454,6 +480,7 @@ class AudioView(QWidget):
     def stop(self):
         if self.player:
             self.player.stop()
+            self._has_video(False)
             self.player.setSource(QUrl())
         if self._tmp:
             try:
