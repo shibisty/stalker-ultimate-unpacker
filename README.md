@@ -79,6 +79,85 @@ light themes, several languages. The formats are ported from the `@gmvjs/xray-v1
 - **Background loading:** a file is read, unpacked and parsed in a background thread with a progress bar of its
   stages and a Cancel button; a level is sent to the graphics card in slices and its textures load in worker threads
   while you can already fly around it. Choosing another file drops the load in progress.
+- **Editing a level (XRLC 13-14: SoC, CS, CoP, their mods):** a click selects a prop (every placed copy of a model
+  compiled into the level) or a spawn object from `level.spawn` (shown with its model from `meshes/`, or as a small
+  box when it has none: restrictors, anomalies, smart covers). G moves, R rotates, T scales, X / Y / Z lock an axis,
+  click or Enter applies, right button or Esc cancels, Ctrl+Z undoes; the panel takes exact numbers. Changes live in
+  the view until **Export the level** (right button): the moved props go into `level` (placement, bounds, LOD
+  billboards and the bounds of every parent node), spawn objects into `level.spawn` and `spawns/all.spawn`. The
+  target folder is taken as the root of gamedata, so the files land where the engine looks for them over its
+  archives; the originals are kept as `.bak`.
+- **Viewport of a level:** 1–4 views, each with its own camera (perspective or orthographic); the navigation cube
+  in a view's corner turns it to top / bottom / front / back / left / right, the view's name switches perspective.
+  The **View** menu holds every switch: wireframe, textures, lighting, detail textures, grass, and the layers
+  **AI grid** (nodes coloured by cover; the ones made by the last recomputation in orange) and **Collision**
+  (wireframe of `level.cform`), redrawn after each recomputation. The selected object has Blender-like handles:
+  arrows and a square to move, rings to rotate, boxes and a circle to scale (mode buttons ✥ ⟳ ⤢), dragged right in
+  the view. **Recompute** does everything; its menu runs one step (only light, only collision…).
+- **Decompiling a level into the X-Ray SDK format** (button "Compiled ▾" → "Decompile into rawdata…", or the context
+  menu of a `level` file): `rawdata/` next to `gamedata` (or a chosen folder when the game is read-only) gets
+  `levels/<name>.level` and `levels/<name>/scene_object.part` (LTX, as SDK 0.7 and IX-Ray save them) and
+  `objects/levels/<name>/`: the static geometry as an `.object` per sector, the collision that has no render geometry
+  (invisible walls) as one more, and every multiple-usage model once in model space, placed by the scene as many
+  times as the level has it. Game materials are taken from the collision faces under each surface, xrLC shaders
+  from `shaders_xrlc.xr` by what the surface does. When a game has both, the same button switches the view between
+  the compiled level and its SDK scene; SDK scenes (`.level`) open on their own too, objects can be moved there and
+  saved back into `scene_object.part`. Jupiter (CoP EE): 150 sectors, 74 models in 3,015 places, 48,099 collision
+  faces without render geometry, 3.1 M triangles read back = the compiled level; 55 s. Also written: `light.part`
+  (the lights the compiled level keeps: the run-time ones; lights that only baked lightmaps are gone with the build),
+  `glow.part`, `sector.part` (a sector per sector object) and `portal.part`, `way.part` (the patrol paths of
+  `all.spawn` on this level) and `ai_map.part` (binary, the AI grid node for node). Lights, glows and way points show
+  in the scene as small boxes, in the scene list under their own groups, and are moved and saved like objects; the
+  AI layer of the view reads `ai_map.part`. Jupiter: 55 lights, 42 glows, 150 sectors, 530 portals, 1,357 paths
+  (2,464 points), 1,486,320 AI nodes (positions within 0.03 mm, links identical). `spawn.part` holds the spawn
+  objects as the editor keeps them: each packet as a typed key stream (`000001`, `000002`… in Spawn_Read's order),
+  read with the field layouts of every server-entity class (version branches of SoC, CS and CoP included) plus the
+  fields the games' scripts add (zones, smart terrains, smart covers, level changers, stalkers, monsters, squads);
+  restrictors and zones get their shapes as attached shape objects. The source is the level's `level.spawn` when the
+  game ships it (graph points keep their names), otherwise the level's objects of `all.spawn` and graph points made
+  from the game graph. `detail_object.part` holds the detail map and one `.object` per detail model. Jupiter: 2,830
+  spawn objects (348 graph points), 16 detail models, all written; Escape (SoC) 1,123 and Swamps (CS) 1,661 of 1,662
+  (the CS actor's script state is not known). Spawn objects show as boxes in their own group of the scene list. xrLC
+  (building the level from the scene) is the next stage. The parts were not yet opened in SDK 0.7 / the IX-Ray SDK
+  itself.
+- **Particles.** `particles.xr` opens as a library: effects and groups in their folders with a search, the chosen
+  one played in a small 3D view (play / pause, restart, loop, frame, grid; drag to turn, right drag to pan, wheel to
+  zoom) and its settings as text (sprite, frames, time limit, every action with its domains; group items link to
+  their effects). The effects run the way the engine runs them: 33 ms steps, the compiled actions in their order
+  (source, move, kill old, gravity, target colour / size / rotation / velocity, random velocity / acceleration /
+  displacement, damping, speed limit, orbit point, vortex, scatter, jet, explosion, turbulence, sink, bounce), the
+  same domain generators, sprites built as CParticleEffect builds them (camera-facing or aligned to their path,
+  animated frames, velocity scale), additive / blended / multiplied by the effect's shader. Read: SoC (including its
+  older action layout), CS, CoP, the Enhanced Edition and 2004 builds (1833, 1849). The static particles of a level
+  (`level.ps_static`) play in the level view around the camera (the 48 nearest within 150 m; "View ▾ → Particles"),
+  are listed under "Particles" in the scene list and move with their box; the decompiler writes them into `ps.part`.
+  Not simulated: collisions with the level, Avoid, Follow, Gravitate, MatchVelocity, OrbitLine; distortion effects
+  are not drawn in the level.
+- **Scene list** in the right sidebar (above the properties) for a level: props grouped by model, spawn objects by
+  section, SDK scene objects by their model, each with an icon of its kind (tree, prop, anomaly, restrictor, graph
+  point, smart terrain / cover, ladder, light, character, weapon, item, sector, collision); a search over names,
+  models and textures (Enter selects the next match and flies to it); **Follow** keeps the list scrolled to the
+  object the active view looks at. Under the search a row of icon buttons, one per kind of object on the level (also a
+  **Types ▾** list with titles and counts, and "show / hide all types"), hides or shows every object of that kind at
+  once. A row selects the object in the view and the view's selection
+  is found in the list; a double click flies the camera to it; check boxes hide objects or whole groups ("show only
+  this", "show everything" in the context menu); changed objects are marked with ●. The transform panel (position,
+  rotation, scale, reset, undo) sits under the list.
+- **Recomputing an edited level** (buttons over the level: Collision, AI grid, Graph points, Light, All). Results
+  stay in memory and go out with the export; the export dialog lists what was recomputed and what is stale.
+  - *Collision:* the moved props' faces in `level.cform` move with them (found as the pieces of the collision mesh
+    inside the prop's box that hug its surface).
+  - *AI grid:* `level.ai` is rebuilt around the old and new places of moved props the way the SDK builds it (9 × 9
+    rays per cell, slope, step up / down, holes); nodes appear only where there were nodes or where the prop stood,
+    so hand-cut areas stay cut. The nodes are renumbered in the engine's order and every reference follows: graph
+    points, death and artefact points, spawn objects, patrol paths. Covers are corrected by the change in openness.
+  - *Graph points:* the level's cross table is rebuilt exactly as xrAI does (checked byte for byte on SoC, CS and CoP
+    levels); moved spawn objects get the node and graph point under them; a moved `graph_point` moves its graph
+    point and rescales its edges. CoP and CS keep the graph in `all.spawn`, SoC in `game.graph` + `level.gct`.
+  - *Light:* the moved props' light line (`c_scale` / `c_bias`) is refitted from the sky and sun they see at the new
+    place against what they saw at the old one.
+  - Ray casting runs in `suu/core/native/geo.c` (built by `scripts/build_native.py`, as the other helpers); without
+    it numpy is used — fine for collision and AI, slow for light.
 - **Unpacking:** "Unpack selected", "Unpack all", the context menu, dragging files and folders from the tree into
   the file manager. A selected archive is unpacked into a folder with its name.
 - **Drop onto the window:** a game folder, an archive or a single file opens at once; the game is detected
@@ -206,6 +285,26 @@ built locally.
 Only the Linux build has been run (PyInstaller; the built program starts and opens a game folder). The scripts for
 Windows, the Store and macOS and both GitHub Actions templates are written but have not been run.
 
+## Level editing: what is supported
+
+Editing works on compiled levels; what matters is the format a level was compiled in, not the game.
+
+| Levels | Moving props and spawn | Collision | AI grid | Graph | Light | Checked |
+|---|---|---|---|---|---|---|
+| SoC (WW / RU) | yes | yes | yes (`level.ai` v8) | yes (`game.graph` + `level.gct`) | yes | `l01_escape`, through the interface |
+| CS | yes | yes | yes (v10) | yes (graph in `all.spawn`) | yes | `marsh` |
+| CoP | yes | yes | yes (v10) | yes (`all.spawn`) | yes | through CoP EE |
+| CoP EE | yes | yes | yes | yes | yes | `jupiter`, fully |
+| SoC EE, CS EE | yes | yes | yes | yes | yes | open; recomputation not run yet |
+| Mods on the SoC / CoP engine (Anomaly, OGSR, IX-Ray, OLR) | yes | yes | yes, with `level.ai` 8–10 | yes | yes | editing opened, recomputation not run |
+| Lost Alpha / LA DC | yes | yes | to check | to check | yes | no |
+| Builds from 2005 (XRLC 13) | yes | yes | to check (older `level.ai`) | to check (older graph and spawn) | yes | no |
+| Builds before 2005 (XRLC ≤ 12, no `level.geom`) | no | — | — | — | — | — |
+| X-Ray 2.0 (2011: editor projects, not compiled) | no | — | — | — | — | — |
+
+An unknown version of a file is refused with a message, nothing is written. Approximate: the covers of CoP / CS AI
+nodes (corrected relative to the stored ones), the shadows a moved prop cast stay in the lightmaps.
+
 ## What has been tested
 
 Testing was done on real game files. Read sample: about every 40th file of each archive, up to 3 MB.
@@ -247,6 +346,8 @@ Testing was done on real game files. Read sample: about every 40th file of each 
 | Interface | start page, tree, every kind of preview, themes, search — in Qt on headless Linux (Xvfb) |
 | Lighting, terrain, grass | `l01_escape` (SoC 1.0): 6 lightmaps, terrain with the mask and 4 detail textures, grass — 108,626 clumps (14% of the game density) |
 | OpenGL | a model, the `mp_pool` (CoP) and `l01_escape` (SoC) levels — software OpenGL (Mesa llvmpipe); `l01_escape` was opened on Windows by the user (before lighting was added) |
+| Editing a level | CoP EE `jupiter`: 3,015 props (74 models) and 2,830 spawn objects (988 with models, 182 unique) in 10 s; a click picks the tree under the cursor; G + X moved it along X only, R turned it, Ctrl+Z restored the matrix exactly; export of 3 moved props in 0.08 s — read back, their matrices are the new ones, the other 3,012 unchanged, every child inside its parent's bounds; a moved spawn object written to `level.spawn` and to the right one of its 4 namesakes in `all.spawn` (position and angle); a second export over the first gives the same bytes as from the original. In the game — not checked yet |
+| Recomputing a level | `jupiter` (CoP EE), `marsh` (CS), `l01_escape` (SoC): level.ai v10 / v10 / v8 and the cross tables read and written back byte for byte; the cross tables rebuilt from the AI grid match the shipped ones in every cell; a tree moved 8 m: 72 collision faces moved, 124 nodes dropped and 125 grown (the hole left the old trunk and appeared at the new one), 1,486,321 nodes renumbered, every spawn object of the level consistent with the new cross table; light of a prop at its own place reproduces the stored values (0.45 / 0.22 → 0.45 / 0.22) and rises when lifted into the open. Times on 2 cores: collision 1–15 s, AI 6–13 s, light 2–7 s. In the game — not checked yet |
 
 ### Not tested
 
@@ -271,9 +372,12 @@ Testing was done on real game files. Read sample: about every 40th file of each 
 
 - Models have no animations; skeletal ones are shown in their bind pose. The 2001 – 2003 models without IK data
   stand in the first frame of an idle animation (in the engine they have no bind pose at all).
-- Levels: no sky, spawned objects or dynamic lights. Lighting is the baked one with a single nominal "day"
+- Levels: no sky or dynamic lights; spawned characters stand in their bind pose. Lighting is the baked one with a single nominal "day"
   (brightness: + and −). Grass is thinned to 3 million triangles and placed by the game's rules, but not clump for
   clump.
+- Recomputing a level: the light of moved props is refitted, but the shadows they cast stay baked in the level's
+  lightmaps where they were; covers of CoP / CS AI nodes (high and low) are corrected relative to the stored ones —
+  the compiler that made them is not public.
 - Transparency (glass, water, grates) is guessed from shader and texture names, so mistakes are possible.
 - Without OpenGL 2.1 models are drawn in software (no textures) and levels are not shown.
 - `.thm`, `.xr`, `.spawn`, `.omf`, `.object` are shown as hex for now.
@@ -310,6 +414,27 @@ Testing was done on real game files. Read sample: about every 40th file of each 
     suu/core/ogsr.py        OGSR level files: level.fog_vol
     suu/core/native/        C helpers (LZHUF, BC7), built by scripts/build_native.py
     suu/core/level.py       levels: level + level.geom
+    suu/core/level_export.py  moved props back into `level`
+    suu/core/spawn.py       level.spawn / all.spawn: objects, positions, export
+    suu/core/cform.py       level.cform: read, find a prop's faces, move, write
+    suu/core/ai_map.py      level.ai v8-10: read, write, node lookup, renumbering
+    suu/core/ai_rebuild.py  AI nodes grown again where the level changed; covers
+    suu/core/game_graph.py  game graph, cross tables (inside or level.gct)
+    suu/core/relight.py     light of moved props
+    suu/core/level_edit.py  the recomputation steps and their results
+    suu/core/raycast.py     rays against the collision mesh (native/geo.c or numpy)
+    suu/core/sdk.py         X-Ray SDK formats: .object, LTX scene files, shader and material libraries
+    suu/core/decompile.py   compiled level -> SDK scene in rawdata
+    suu/core/decompile_parts.py  lights, glows, sectors, portals, ways, spawn, AI map, details -> .part
+    suu/core/spawn_schema.py     field layouts of spawn packets per class (+ script fields) -> typed LTX keys
+    suu/core/particles.py        particles.xr (effects, groups, action lists), level.ps_static
+    suu/core/particles_sim.py    particle effects and groups run the engine's way -> sprites
+    suu/ui/particles_view.py     the particle library browser with a live preview
+    suu/core/sdk_scene.py   SDK scene -> meshes and objects for the view; saving moved objects
+    suu/core/xform.py       X-Ray rotations (HPB) and placement matrices
+    suu/ui/scene.py         the level on the CPU side: one buffer, grid cells, culling, picking
+    suu/ui/export_dialog.py the export of an edited level
+    suu/ui/outliner.py      the scene list of a level in the sidebar
     suu/core/details.py     grass: level.details + level.cform, .dm
     suu/core/materials.py   detail textures and terrain layers: textures.ltx, .thm, shaders.xr
     suu/ui/glview.py        OpenGL: models and levels
@@ -326,10 +451,10 @@ The keys of the Shadow of Chernobyl cipher are the constants from the open X-Ray
 
 ## Roadmap
 
-1. Levels as scenes: pick an object with a click; move, rotate and scale it; a context menu on the selected object or
-   prop — unpack exactly it to a chosen folder or export it to Blender.
+1. Levels as scenes: a context menu on the selected object or prop — unpack exactly it to a chosen folder or export
+   it to Blender; spawn objects of `all.spawn` for levels without `level.spawn`.
 2. Export to Blender: levels of every kind — the builds, the released games, Survarium and Metro.
-3. Models: animations (OMF, the builds' motions), `.object`; levels: sky, spawned objects.
+3. Models: animations (OMF, the builds' motions), `.object`; levels: sky.
 4. `.thm`, `.xr`, `.spawn`, sound parameters from the OGG comment.
 5. S.T.A.L.K.E.R. 2 (2011): animations `.clip`, SpeedTree trees, terrain blending, lights.
 6. Survarium (Vostok Engine).

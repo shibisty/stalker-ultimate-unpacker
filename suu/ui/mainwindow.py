@@ -6,6 +6,8 @@ import struct
 import shutil
 import tempfile
 
+import numpy as np
+
 from PyQt6.QtCore import QMimeData, QSettings, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QDrag, QGuiApplication
 from PyQt6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFileIconProvider, QFrame, QGridLayout, QHBoxLayout, QLabel,
@@ -401,7 +403,22 @@ class MainWindow(QMainWindow):
             ll2.addWidget(w, 0, Qt.AlignmentFlag.AlignHCenter)
         ll2.addStretch(2)
         self.v_gl = GLView() if GLView else None
-        for v in (self.v_msg, self.v_load, self.v_text, self.v_hex, self.v_image, self.v_audio, self.v_model) + ((self.v_gl,) if self.v_gl else ()):
+        if self.v_gl:
+            self.v_gl.exportRequested.connect(self._export_level)
+            self.v_gl.recomputeRequested.connect(self._recompute)
+            self.v_gl.sceneEdited.connect(self._recompute_state)
+            self.v_gl.overlayRequested.connect(self._overlay_requested)
+            self.v_gl.decompileRequested.connect(lambda: self._decompile_level())
+        self._level_ctx = None
+        self._level_edit = None
+        self._rc_job = None
+        try:
+            from .particles_view import ParticlesView
+            self.v_particles = ParticlesView()
+        except Exception:  # noqa: BLE001 - no OpenGL widgets: particle libraries open as hex
+            self.v_particles = None
+        for v in (self.v_msg, self.v_load, self.v_text, self.v_hex, self.v_image, self.v_audio, self.v_model) + \
+                ((self.v_gl,) if self.v_gl else ()) + ((self.v_particles,) if self.v_particles else ()):
             self.views.addWidget(v)
         ml.addWidget(self.views, 1)
         split.addWidget(mid)
@@ -410,13 +427,30 @@ class MainWindow(QMainWindow):
         right.setObjectName("panel")
         rl = QVBoxLayout(right)
         rl.setContentsMargins(8, 8, 8, 8)
+        props_box = QWidget()
+        pl = QVBoxLayout(props_box)
+        pl.setContentsMargins(0, 0, 0, 0)
         h = QLabel(tr("prop.title").upper())
         h.setObjectName("h2")
-        rl.addWidget(h)
+        pl.addWidget(h)
         self.props = QTextBrowser()
         self.props.setFrameShape(QFrame.Shape.NoFrame)
         self.props.setOpenLinks(False)
-        rl.addWidget(self.props, 1)
+        pl.addWidget(self.props, 1)
+        # a level's scene above the properties: its objects, selectable and editable
+        self.right_split = QSplitter(Qt.Orientation.Vertical)
+        self.outliner = None
+        if self.v_gl:
+            from .outliner import Outliner
+            self.outliner = Outliner(self.v_gl)
+            self.v_gl.dock_inspector(self.outliner.panel_slot)
+            self.outliner.hide()
+            self.right_split.addWidget(self.outliner)
+        self.right_split.addWidget(props_box)
+        if self.outliner is not None:
+            self.right_split.setStretchFactor(0, 1)
+            self.right_split.setStretchFactor(1, 0)
+        rl.addWidget(self.right_split, 1)
         split.addWidget(right)
         split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 1)
@@ -626,6 +660,8 @@ class MainWindow(QMainWindow):
         if self._load_task is not None:
             self._load_task.cancel = True   # the old load stops at its next stage; its result is dropped
         self.v_audio.stop()
+        if self.outliner is not None:
+            self.outliner.hide()
         if self.v_gl and self.views.currentWidget() is self.v_gl:
             self.v_gl.clear()   # free the buffers of the previous model or level
         self.file_title.setText(node.path or node.name)
@@ -757,6 +793,10 @@ class MainWindow(QMainWindow):
             return {"kind": "archive", "arc": node.opened}
         if gl and node.name.lower().endswith(".xprj"):
             return self._load_xr2_level(node, stage)
+        if gl and node.name.lower().endswith(".level") and node.size < (4 << 20):
+            head = node.read_head(64)
+            if head.lstrip().startswith(b"["):        # an SDK scene saved as LTX (SDK 0.7, IX-Ray, our decompiler)
+                return self._load_sdk_level(node, stage)
         if gl and node.name.lower() == "level" and node.parent is not None:
             node.parent.ensure_listed()
             head = node.read_head(16)
@@ -765,6 +805,14 @@ class MainWindow(QMainWindow):
         stage(0, 2, tr("load.reading", name=node.name))
         data = node.read()
         stage(1, 2, tr("load.parsing", name=node.name))
+        if node.name.lower().endswith(".xr") and self.v_particles is not None and data[:4] == b"\x01\0\0\0":
+            from ..core import particles
+            try:
+                lib = particles.parse_library(data)
+                if lib["effects"] or lib["groups"]:
+                    return {"kind": "particles", "lib": lib, "res": self._resolver(node)}
+            except (particles.ParticleError, ValueError):
+                pass
         if node.name.lower().endswith(".fog_vol"):   # OGSR: binary fog volumes, shown decoded as LTX
             try:
                 from ..core import ogsr
@@ -878,11 +926,390 @@ class MainWindow(QMainWindow):
                     r["meshes"] += gm
                 except Exception as e:  # noqa: BLE001 - the level is shown without grass
                     grass = str(e)
+        sp = (node.parent.children or {}).get("level.spawn")
+        r["spawn"] = None
+        if sp is not None and "instances" in r:
+            stage(5, N, tr("load.spawn"))
+            try:
+                r["spawn"] = self._level_spawn(node, sp, r)
+            except Exception as e:  # noqa: BLE001 - the level is shown without spawn objects
+                r["spawn"] = {"error": str(e)}
+        ps = (node.parent.children or {}).get("level.ps_static")
+        r["particles"] = None
+        if ps is not None and "instances" in r:
+            try:
+                r["particles"] = self._level_particles(node, ps, r)
+            except Exception as e:  # noqa: BLE001 - the level is shown without its particles
+                r["particles"] = {"error": str(e)}
         stage(5, N, tr("load.vertices"))
-        r["prep"] = GLView.prepare_scene(r["meshes"])
+        r["prep"] = GLView.prepare_scene(r["meshes"], r.get("instances"))
         # every texture of the level asked for now: a solid 7z cuts them out while the geometry goes to the card
         res.prefetch(sorted({t for c in r["prep"]["cpu"] for t in c["tex"] if t}))
-        return {"kind": "level", "r": r, "res": res, "terrain": terrain, "grass": grass}
+        return {"kind": "level", "r": r, "res": res, "terrain": terrain, "grass": grass, "node": node}
+
+    SPAWN_MODELS, SPAWN_TRIS = 800, 2_500_000
+    MARKER = (np.array([[x, y, z] for x in (-.25, .25) for y in (0, .5) for z in (-.25, .25)], np.float32),
+              np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1], [2, 3, 7], [2, 7, 6],
+                        [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]], np.int32))
+
+    @staticmethod
+    def _gamedata_root(path):
+        """'gamedata/levels/x/level' -> 'gamedata/'; 'levels/x/level' -> ''."""
+        i = path.lower().rfind("levels/")
+        return path[:i] if i >= 0 else ""
+
+    def _level_spawn(self, node, sp_node, r):
+        """Objects of level.spawn as movable instances: their models (meshes/*.ogf) where there are any, a small box
+        where there are none (restrictors, anomalies, smart covers...). The meshes are appended to r["meshes"]."""
+        from ..core import ogf, spawn
+        from .glview import compose
+        root = self._gamedata_root(node.path)
+        objs = spawn.level_spawn(sp_node.read())
+
+        def find(v):
+            for b in (root + "meshes/", node.parent.path + "/"):
+                f = self.vfs.find(b + v)
+                if f is not None and not f.is_dir:
+                    return f
+            return None
+        vis = [spawn.visual_of(o, lambda v: find(v) is not None) for o in objs]
+        want = sorted({v for v in vis if v})[:self.SPAWN_MODELS]
+        nodes = {v: find(v) for v in want}
+        self.vfs.prefetch(list(nodes.values()))
+        models, tris = {}, 0
+        for v in want:
+            try:
+                m = ogf.parse(nodes[v].read())["meshes"]
+            except Exception:  # noqa: BLE001 - shown as a box
+                continue
+            models[v] = m
+        groups = {}
+        base = len(r["instances"])
+        insts = []
+        for o, v in zip(objs, vis):
+            meshes = models.get(v)
+            n = sum(len(m["idx"]) for m in meshes) if meshes else 12
+            if meshes and tris + n > self.SPAWN_TRIS:
+                meshes = None
+            tris += n if meshes else 12
+            ang = o["angle"]
+            M = compose(np.array(o["pos"], np.float64), (ang[1], ang[0], ang[2]), np.ones(3))
+            k = base + len(insts)
+            I = {"kind": "spawn", "matrix": M, "matrix0": M.copy(), "parts": [], "id": k, "obj": o,
+                 "name": o["name"], "section": o["section"], "visual": v if meshes else None}
+            R, t = M[:3, :3].astype(np.float32), M[3, :3].astype(np.float32)
+            for m in meshes or [{"pos": self.MARKER[0], "nor": self.MARKER[0] * 2, "uv": np.zeros((8, 2), np.float32),
+                                 "idx": self.MARKER[1], "texture": "", "shader": "marker"}]:
+                key = (m.get("texture", ""), m.get("shader", ""))
+                gr = groups.setdefault(key, {"pos": [], "nor": [], "uv": [], "idx": [], "inst": [], "n": 0})
+                pos0, nor0 = np.asarray(m["pos"], np.float32), np.asarray(m["nor"], np.float32)
+                I["parts"].append({"shader": key, "first": gr["n"], "count": len(pos0), "pos0": pos0, "nor0": nor0})
+                gr["pos"].append(pos0 @ R + t)
+                gr["nor"].append(nor0 @ R)
+                gr["uv"].append(np.asarray(m["uv"], np.float32))
+                gr["idx"].append(np.asarray(m["idx"], np.int64).reshape(-1, 3) + gr["n"])
+                gr["inst"].append(np.full(len(gr["idx"][-1]), k, np.int32))
+                gr["n"] += len(pos0)
+            insts.append(I)
+        mesh_of = {}
+        for key, gr in groups.items():
+            mesh_of[key] = len(r["meshes"])
+            r["meshes"].append({"pos": np.concatenate(gr["pos"]), "nor": np.concatenate(gr["nor"]), "uv": np.concatenate(gr["uv"]),
+                                "idx": np.concatenate(gr["idx"]), "inst": np.concatenate(gr["inst"]),
+                                "texture": key[0], "shader": key[1]})
+        for I in insts:
+            I["parts"] = [dict(p, mesh=mesh_of[p["shader"]]) for p in I["parts"]]
+        r["instances"] += insts
+        return {"objects": len(objs), "models": sum(1 for I in insts if I["visual"]), "unique": len(models),
+                "path": sp_node.path}
+
+    def particle_library(self, node):
+        """particles.xr of the game the file belongs to, parsed once (None when there is none)."""
+        from ..core import particles
+        root = self._gamedata_root(node.path)
+        for path in (root + "particles.xr", "gamedata/particles.xr", "particles.xr"):
+            f = self.vfs.find(path)
+            if f is not None and not f.is_dir:
+                cache = getattr(self, "_ps_libs", None)
+                if cache is None:
+                    cache = self._ps_libs = {}
+                if f.path not in cache:
+                    try:
+                        cache[f.path] = particles.parse_library(f.read())
+                    except (particles.ParticleError, ValueError):
+                        cache[f.path] = None
+                return cache[f.path]
+        return None
+
+    def _sdk_particle_lib(self, node):
+        """An SDK scene in rawdata/: the particles of the game next to it."""
+        lib = self.particle_library(node)
+        if lib is None and "rawdata/" in node.path:
+            twin = self.vfs.find(node.path.split("rawdata/")[0] + "gamedata/particles.xr")
+            if twin is not None:
+                return self.particle_library(twin)
+        return lib
+
+    def _level_particles(self, node, ps_node, r):
+        """level.ps_static -> one small box per particle object (kind "ps", "ps_ref" = its effect or group), played by
+        the view around the camera."""
+        from ..core import particles
+        items = particles.parse_ps_static(ps_node.read())
+        lib = self.particle_library(node)
+        base = len(r["instances"])
+        v0, f0 = self.MARKER
+        pos, nor, idx, inst = [], [], [], []
+        insts = []
+        for i, it in enumerate(items):
+            M = np.asarray(it["matrix"], np.float64).copy()
+            M[:, 3] = (0, 0, 0, 1)
+            k = base + i
+            R, t = M[:3, :3].astype(np.float32), M[3, :3].astype(np.float32)
+            insts.append({"kind": "ps", "matrix": M, "matrix0": M.copy(), "id": k, "name": it["name"],
+                          "section": it["name"], "ps_ref": it["name"], "visual": None,
+                          "parts": [{"shader": ("", "marker"), "first": i * 8, "count": 8, "pos0": v0 * 0.6,
+                                     "nor0": v0 * 2}]})
+            pos.append(v0 * 0.6 @ R + t)
+            nor.append(v0 * 2 @ R)
+            idx.append(f0.astype(np.int64) + i * 8)
+            inst.append(np.full(len(f0), k, np.int32))
+        if insts:
+            mi = len(r["meshes"])
+            r["meshes"].append({"pos": np.concatenate(pos), "nor": np.concatenate(nor), "uv": np.zeros((len(items) * 8, 2), np.float32),
+                                "idx": np.concatenate(idx), "inst": np.concatenate(inst), "texture": "", "shader": "marker"})
+            for I in insts:
+                I["parts"] = [dict(p, mesh=mi) for p in I["parts"]]
+            r["instances"] += insts
+        known = sum(1 for it in items if lib and (it["name"] in lib["groups"] or it["name"] in lib["effects"]))
+        return {"objects": len(items), "known": known, "lib": lib}
+
+    def _show_outliner(self, instances):
+        if self.outliner is None:
+            return
+        if not instances:
+            self.outliner.hide()
+            return
+        self.outliner.fill(self.v_gl.instances())
+        self.outliner.show()
+        h = sum(self.right_split.sizes()) or 800
+        self.right_split.setSizes([int(h * 0.72), int(h * 0.28)])
+        splitter = self.right_split.parentWidget()
+        while splitter is not None and not isinstance(splitter, QSplitter):
+            splitter = splitter.parentWidget()
+        if splitter is not None:                     # room for the scene list and the transform panel
+            sz = splitter.sizes()
+            if len(sz) == 3 and sz[2] < 360:
+                splitter.setSizes([sz[0], max(300, sz[1] - (360 - sz[2])), 360])
+
+    def _export_level(self):
+        """The moved props and spawn objects -> level, level.spawn and all.spawn in a folder taken as gamedata,
+        with whatever was recomputed (level.cform, level.ai, the game graph)."""
+        from .export_dialog import ExportDialog
+        ctx = self._level_ctx
+        g = self.v_gl
+        if getattr(self, "_sdk_ctx", None) is not None and g.edited:
+            self._save_sdk_scene()
+            return
+        if ctx is None or not g.edited:
+            return
+        ExportDialog(self, self.vfs, ctx, g.instances(), set(g.edited), self._level_edit).exec()
+
+    # ---- recomputation of an edited level (collision, AI grid, graph, light) in a worker thread
+    def _edit_state(self):
+        from ..core import level_edit
+        ctx = self._level_ctx
+        if ctx is None:
+            return None
+        if self._level_edit is None:
+            node = ctx["node"]
+            root = self._gamedata_root(node.path)
+            rel_dir = node.parent.path[len(root):] + "/"
+            vfs = self.vfs
+
+            def read(rel):
+                n = vfs.find(root + rel)
+                return n.read() if n is not None and not n.is_dir else None
+            self._level_edit = level_edit.LevelEdit(read, rel_dir, self.v_gl.instances(), ctx.get("sun"))
+        return self._level_edit
+
+    # ---- layers over the level: AI grid and collision, from the files or from the last recomputation
+    def _run_bg(self, fn, done):
+        """fn() in a worker thread, done(result or exception) back in the GUI thread."""
+        import threading
+        box = {}
+
+        def run():
+            try:
+                box["r"] = fn()
+            except Exception as e:  # noqa: BLE001
+                box["r"] = e
+        th = threading.Thread(target=run, daemon=True)
+        timer = QTimer(self)
+
+        def poll():
+            if "r" in box:
+                timer.stop()
+                timer.deleteLater()
+                done(box["r"])
+        timer.timeout.connect(poll)
+        timer.start(100)
+        th.start()
+
+    @staticmethod
+    def _overlay_data(ed, key):
+        from ..core import ai_rebuild
+        if key == "cform":
+            ed._load_cform()
+            _ver, v, f, _st = ed.cf
+            return v.copy(), f[:, :3].copy()
+        ai = ed._load_ai()
+        pos = ai.positions().copy()
+        openness = ai_rebuild.unpack_cover(ai.covers[0]).mean(1)[:, None]
+        col = np.float32([0.25, 0.45, 1.0]) * (1 - openness) + np.float32([0.3, 1.0, 0.4]) * openness
+        new = getattr(ed, "last_new_ids", None)
+        if new is not None and len(new):
+            col[np.asarray(new)] = (1.0, 0.6, 0.1)            # made by the last recomputation
+        return pos, col.astype(np.float32)
+
+    def _overlay_requested(self, key, on):
+        if not on or self.v_gl is None:
+            return
+        sctx = getattr(self, "_sdk_ctx", None)
+        if sctx is not None:            # an SDK scene: the AI map from its part (collision is built by xrLC)
+            view = self.v_gl
+            node = self.vfs.find(sctx["node"].path[:-len(".level")] + "/ai_map.part")
+            if key != "ai" or node is None:
+                self.statusBar().showMessage(tr("view.no_layer"), 8000)
+                view.view_actions[key].setChecked(False)
+                return
+
+            def load():
+                from ..core import sdk_scene
+                pos = sdk_scene.read_ai_part(node.read())
+                return pos, np.tile(np.float32([0.3, 1.0, 0.4]), (len(pos), 1))
+
+            def done(r):
+                if isinstance(r, Exception):
+                    self.statusBar().showMessage(tr("view.error", e=r), 10000)
+                    view.view_actions[key].setChecked(False)
+                    return
+                view.set_overlay(key, r)
+            self._run_bg(load, done)
+            return
+        ed = self._edit_state()
+        if ed is None:
+            return
+        self.statusBar().showMessage(tr("view.layer_loading", what=tr("view." + key)))
+        view = self.v_gl
+
+        loading = tr("view.layer_loading", what=tr("view." + key))
+
+        def done(r):
+            if self.statusBar().currentMessage() == loading:
+                self.statusBar().clearMessage()
+            if isinstance(r, Exception):
+                self.statusBar().showMessage(tr("view.error", e=r), 10000)
+                view.view_actions[key].setChecked(False)
+                return
+            if self._level_edit is ed:
+                view.set_overlay(key, r)
+        self._run_bg(lambda: self._overlay_data(ed, key), done)
+
+    def _refresh_overlays(self):
+        g = self.v_gl
+        for key, on in g.show_overlay.items():
+            if on or key in g.overlays:
+                g.overlays.pop(key, None)
+                if on:
+                    self._overlay_requested(key, True)
+
+    def _recompute_state(self):
+        ed = self._level_edit
+        g = self.v_gl
+        if g is None:
+            return
+        if ed is None:
+            g.set_recompute_state({})
+            return
+        cf = bool(ed.moved_props("cf_matrix"))
+        ai = cf or bool(ed.ai_rects)
+        g.set_recompute_state({"collision": cf if ed.done["collision"] else True,
+                               "ai": ai if ed.done["ai"] else True,
+                               "graph": (ai or bool(ed.moved_objects("graph_matrix"))) if ed.done["graph"] else True,
+                               "light": bool(ed.moved_props("light_matrix")) if ed.done["light"] else True})
+
+    def _recompute(self, key):
+        import threading
+        if self._rc_job is not None:
+            return
+        ed = self._edit_state()
+        if ed is None:
+            return
+        steps = {"collision": ["collision"], "ai": ["ai"], "graph": ["graph"], "light": ["light"],
+                 "all": ["collision", "ai", "light"]}[key]
+        job = {"steps": steps, "step": "", "i": 0, "n": 0, "error": None, "done": False, "reports": {}}
+        dlg = QProgressDialog(tr("rc.running", what=tr("rc." + steps[0])), None, 0, 0, self)
+        dlg.setWindowTitle(tr("rc.title_dlg"))
+        dlg.setMinimumDuration(0)
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setAutoClose(False)
+        dlg.show()
+
+        def run():
+            try:
+                for st in steps:
+                    job["step"], job["i"], job["n"] = st, 0, 0
+
+                    def prog(i, n=0):
+                        job["i"], job["n"] = i, n
+                    fn = {"collision": ed.collision, "ai": ed.ai_grid, "graph": ed.graph, "light": ed.light}[st]
+                    job["reports"][st] = fn(prog)
+            except Exception as e:  # noqa: BLE001 - shown to the user
+                import traceback
+                job["error"] = f"{e}\n\n{traceback.format_exc(limit=3)}"
+            job["done"] = True
+        th = threading.Thread(target=run, daemon=True)
+        timer = QTimer(self)
+        self._rc_job = (job, dlg, timer)
+
+        def poll():
+            if job["step"]:
+                dlg.setLabelText(tr("rc.running", what=tr("rc." + job["step"])))
+                if job["n"]:
+                    dlg.setMaximum(job["n"])
+                    dlg.setValue(job["i"])
+            if not job["done"]:
+                return
+            timer.stop()
+            dlg.close()
+            self._rc_job = None
+            if job["error"]:
+                QMessageBox.warning(self, tr("rc.title_dlg"), tr("rc.failed", e=job["error"]))
+            if "light" in job["reports"]:
+                for k, I in enumerate(self.v_gl.instances()):
+                    if "c_scale_new" in I:
+                        self.v_gl.set_light(k, I["c_scale_new"], I["c_bias_new"])
+            self.statusBar().showMessage(self._rc_summary(job["reports"]), 15000)
+            self._recompute_state()
+            self._refresh_overlays()
+        timer.timeout.connect(poll)
+        timer.start(100)
+        th.start()
+
+    @staticmethod
+    def _rc_summary(rep):
+        parts = []
+        if "collision" in rep:
+            r = rep["collision"]
+            parts.append(tr("rc.sum_collision", p=r["props"], f=r["faces"]))
+        if "ai" in rep:
+            r = rep["ai"]
+            parts.append(tr("rc.sum_ai", d=r.get("dropped", 0), m=r.get("made", 0)))
+        if "graph" in rep or "ai" in rep:
+            parts.append(tr("rc.sum_graph"))
+        if "light" in rep:
+            parts.append(tr("rc.sum_light", p=rep["light"]["props"]))
+        return " · ".join(parts)
 
     def _xr2_index(self, root):
         """File names of all models under <root>exported/models (for project paths that moved), once per mount."""
@@ -893,6 +1320,192 @@ class MainWindow(QMainWindow):
             rels = [rel for _n, rel in base.walk_files()] if base is not None and base.is_dir else []
             cache[root] = xr2.model_index(rels)
         return cache[root]
+
+    # ---- SDK scenes (rawdata) and the switch between a compiled level and its decompiled scene
+    @staticmethod
+    def _raw_root(path):
+        """'rawdata/levels/x.level' -> 'rawdata/'"""
+        i = path.lower().rfind("levels/")
+        return path[:i] if i >= 0 else ""
+
+    def _load_sdk_level(self, node, stage):
+        from ..core import sdk_scene
+        root = self._raw_root(node.path)
+        vfs = self.vfs
+
+        def read_raw(rel):
+            n = vfs.find(root + rel)
+            return n.read() if n is not None and not n.is_dir else None
+        stage(0, 3, tr("load.reading", name=node.name))
+        r = sdk_scene.load(read_raw, node.path[len(root):], lambda i, n: stage(1, 3, tr("load.models", i=i, n=n)))
+        stage(2, 3, tr("load.vertices"))
+        r["prep"] = GLView.prepare_scene(r["meshes"], r["instances"])
+        game_root = root[:-len("rawdata/")] if root.lower().endswith("rawdata/") else ""
+        res = self._resolver(node, [game_root + "gamedata/textures/"])
+        res.prefetch(sorted({t for c in r["prep"]["cpu"] for t in c["tex"] if t}))
+        return {"kind": "sdklevel", "r": r, "res": res, "node": node}
+
+    def _save_sdk_scene(self):
+        """Moved objects of an SDK scene -> their part files (scene_object, light, glow, way), in place on disk (a .bak
+        is kept) or, when the scene is not writable, into a chosen folder."""
+        from ..core import sdk_scene
+        node = self._sdk_ctx["node"]
+        inst = self.v_gl.instances()
+        edited = set(self.v_gl.edited)
+        names = sorted({inst[k].get("part", "scene_object.part") for k in edited if inst[k].get("kind") == "sdk"})
+        base = node.path[:-len(".level")] + "/"
+        target_dir = None
+        saved = []
+        for part_name in names:
+            part = self.vfs.find(base + part_name)
+            if part is None:
+                continue
+            data = sdk_scene.save_part(part.read().decode("cp1251", "replace"), inst, edited, part_name)
+            path = part.disk if part.disk and part.archive is None and os.access(os.path.dirname(part.disk), os.W_OK) else None
+            if path is None:
+                if target_dir is None:
+                    target_dir = QFileDialog.getExistingDirectory(self, tr("sdk.save"))
+                    if not target_dir:
+                        return
+                path = os.path.join(target_dir, part_name)
+            try:
+                if os.path.isfile(path) and not os.path.exists(path + ".bak"):
+                    shutil.copy2(path, path + ".bak")
+                with open(path, "wb") as f:
+                    f.write(data)
+                saved.append(path)
+            except OSError as e:
+                QMessageBox.warning(self, tr("sdk.save"), tr("exp.failed", e=e))
+                return
+        for I in inst:
+            I["matrix0"] = I["matrix"].copy()
+        self.v_gl.edited.clear()
+        self.statusBar().showMessage(tr("sdk.saved", path=", ".join(saved)), 10000)
+
+    def _twin(self, node):
+        """The other form of a level: compiled gamedata/levels/x/level <-> rawdata/levels/x.level (or None)."""
+        p = node.path
+        low = p.lower()
+        if low.endswith(".level"):
+            root = self._raw_root(p)
+            name = p[len(root) + len("levels/"):-len(".level")]
+            game = root[:-len("rawdata/")] if root.lower().endswith("rawdata/") else ""
+            n = self.vfs.find(f"{game}gamedata/levels/{name}/level")
+        else:
+            i = low.rfind("levels/")
+            if i < 0 or node.parent is None:
+                return None
+            name = node.parent.name
+            base = p[:i]
+            game = base[:-len("gamedata/")] if base.lower().endswith("gamedata/") else base
+            n = self.vfs.find(f"{game}rawdata/levels/{name}.level")
+        return n if n is not None and not n.is_dir else None
+
+    def _source_switch(self, node, current):
+        twin = self._twin(node)
+        self.v_gl.set_source_choice(current, twin is not None, lambda: self._preview(twin) if twin is not None else None)
+
+    def _decompile_level(self, node=None):
+        """Compiled level -> SDK scene in rawdata next to gamedata (or a folder the user picks)."""
+        from ..core import decompile
+        node = node or (self._level_ctx or {}).get("node")
+        if node is None:
+            return
+        i = node.path.lower().rfind("levels/")
+        groot = node.path[:i]
+        level_dir = node.path[i:].rsplit("/", 1)[0] + "/"
+        game_disk = None
+        gnode = self.vfs.find(groot.rstrip("/")) if groot else None
+        if gnode is not None and gnode.disk:
+            game_disk = os.path.dirname(gnode.disk.rstrip("/\\"))
+        elif self.vfs and os.path.isdir(self.vfs.source):
+            game_disk = self.vfs.source
+        out = os.path.join(game_disk, "rawdata") if game_disk else ""
+        if not out or not os.access(game_disk, os.W_OK):
+            out = QFileDialog.getExistingDirectory(self, tr("dc.pick"), self.settings.value("export_dir", ""))
+            if not out:
+                return
+        vfs = self.vfs
+
+        def read(rel):
+            n = vfs.find(groot + rel)
+            return n.read() if n is not None and not n.is_dir else None
+        dlg = QProgressDialog(tr("dc.running"), None, 0, 6, self)
+        dlg.setWindowTitle(tr("dc.title"))
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.show()
+        state = {}
+
+        def prog(i, n, what):
+            state["p"] = (i, n, what)
+
+        def tick():
+            if "p" in state:
+                i, n, what = state["p"]
+                dlg.setMaximum(n)
+                dlg.setValue(i)
+                dlg.setLabelText(tr("dc.running") + "\n" + tr("dc.step_" + what))
+        timer = QTimer(self)
+        timer.timeout.connect(tick)
+        timer.start(150)
+
+        def done(r):
+            timer.stop()
+            dlg.close()
+            if isinstance(r, Exception):
+                QMessageBox.warning(self, tr("dc.title"), tr("dc.failed", e=r))
+                return
+            self._rescan_disk(out)
+            msg = tr("dc.done", path=out, s=r["sectors"], m=r["mu_models"], p=r["mu_placed"], c=r["collision_only"])
+            msg += "\n" + tr("dc.parts", l=r.get("lights", 0), g=r.get("glows", 0), pt=r.get("portals", 0),
+                              w=r.get("ways", 0), sp=r.get("spawn", 0), gp=r.get("spawn_graph_points", 0),
+                              n=r.get("ai_nodes", 0), d=r.get("detail_models", 0))
+            unk = r.get("spawn_unknown") or {}
+            if unk:
+                msg += "\n" + tr("dc.spawn_unknown", n=sum(unk.values()),
+                                  list=", ".join(f"{k} ×{v}" for k, v in sorted(unk.items(), key=lambda x: -x[1])[:8]))
+            QMessageBox.information(self, tr("dc.title"), msg)
+            cur = (self._level_ctx or {}).get("node")
+            if cur is not None:
+                self._source_switch(cur, "compiled")
+        self._run_bg(lambda: decompile.decompile(read, level_dir, out, prog), done)
+
+    def _rescan_disk(self, path):
+        """New files on disk (a decompiled scene): the folders up to them listed again."""
+        if not self.vfs:
+            return
+        path = os.path.normcase(os.path.abspath(path))
+
+        def walk(n):
+            if n.is_dir and n.disk and path.startswith(os.path.normcase(os.path.abspath(n.disk))):
+                n.listed = False
+                n.ensure_listed()
+                for c in list((n.children or {}).values()):
+                    walk(c)
+        walk(self.vfs.root)
+        if self._search_mode:
+            return
+        # the tree: items of the rescanned folders are made again (collapsed), new top folders added
+
+        def sync(item, node):
+            have = {item.child(i).data(0, NODE).name for i in range(item.childCount())}
+            for c in node.sorted_children():
+                if c.name not in have and item.childCount():
+                    item.addChild(self._item(c))
+            for i in range(item.childCount()):
+                ch = item.child(i)
+                cn = ch.data(0, NODE)
+                if cn.is_dir and cn.disk and path.startswith(os.path.normcase(os.path.abspath(cn.disk))) and ch.childCount():
+                    ch.takeChildren()
+                    ch.setExpanded(False)
+                    ch.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
+        root_item = self.tree.invisibleRootItem()
+        have = {root_item.child(i).data(0, NODE).name for i in range(root_item.childCount())}
+        for c in self.vfs.root.sorted_children():
+            if c.name not in have:
+                root_item.addChild(self._item(c))
+        sync(root_item, self.vfs.root)
 
     def _load_xr2_level(self, node, stage):
         from ..core import xr2
@@ -939,7 +1552,27 @@ class MainWindow(QMainWindow):
                 self._msg(tr("view.archive_hint") + ("\n\n" + arc.info["header"] if arc.info.get("header") else ""))
             return rows
         if kind == "level":
-            return self._show_level(res)
+            self._sdk_ctx = None
+            rows = self._show_level(res)
+            self._source_switch(res["node"], "compiled")
+            return rows
+        if kind == "sdklevel":
+            r = res["r"]
+            self._level_ctx = None
+            self._sdk_ctx = {"node": res["node"]}
+            self._level_edit = None
+            self.v_gl.set_prepared(r["prep"], res["res"], "fly")
+            self._show_3d()
+            self._show_outliner(r["instances"])
+            self._source_switch(res["node"], "sdk")
+            if any(I.get("ps_ref") for I in r["instances"]):
+                self.v_gl.set_particles(self._sdk_particle_lib(res["node"]))
+            rows += [(tr("prop.format"), tr("prop.sdk_level")), (tr("prop.objects"), r["objects"]),
+                     (tr("prop.placed"), tr("prop.placed_val", n=len(r["instances"]), m=r["models"]))]
+            if r["missing"]:
+                rows.append((tr("prop.missing"), f"{len(r['missing'])}: " + ", ".join(r["missing"][:5])))
+            rows += [(tr("prop.verts"), r["verts"]), (tr("prop.tris"), r["tris"])]
+            return rows
         if kind == "xr2level":
             r = res["r"]
             self.v_gl.set_prepared(r["prep"], res["res"], "fly")
@@ -954,6 +1587,20 @@ class MainWindow(QMainWindow):
             if r["missing"]:
                 rows.append((tr("prop.missing"), f"{len(r['missing'])}: " + ", ".join(r["missing"][:5])))
             rows += [(tr("prop.batches"), len(r["meshes"])), (tr("prop.verts"), r["verts"]), (tr("prop.tris"), r["tris"])]
+            return rows
+        if kind == "particles":
+            lib = res["lib"]
+            self.v_particles.show_library(lib, res["res"])
+            self.views.setCurrentWidget(self.v_particles)
+            rows += [(tr("prop.format"), tr("ps.format", v=lib["version"])), (tr("ps.effects_l"), len(lib["effects"])),
+                     (tr("ps.groups_l"), len(lib["groups"]))]
+            if lib["first_gen"]:
+                rows.append((tr("ps.first_gen"), lib["first_gen"]))
+            soc = sum(1 for e in lib["effects"].values() if e.get("layout") == "soc")
+            if soc:
+                rows.append((tr("ps.soc_layout"), soc))
+            if lib["errors"]:
+                rows.append((tr("ps.errors"), f"{len(lib['errors'])}: " + "; ".join(lib["errors"][:3])))
             return rows
         if kind == "image":
             i = self.v_image.show_image(res["img"], res["info"])
@@ -1112,8 +1759,11 @@ class MainWindow(QMainWindow):
 
     def _show_level(self, res):
         r, terrain, grass = res["r"], res["terrain"], res["grass"]
+        self._level_ctx = {"node": res["node"], "spawn": (r.get("spawn") or {}).get("path"), "sun": r.get("sun")}
+        self._level_edit = None
         self.v_gl.set_prepared(r["prep"], res["res"], "fly")
         self._show_3d()
+        self._show_outliner(r.get("instances") or [])
         rows = [(tr("prop.format"), tr("prop.level", v=r["version"])), (tr("prop.visuals"), r["visuals"]), (tr("prop.shown"), r["shown"])]
         if r["skipped"]:
             rows.append((tr("prop.skipped"), r["skipped"]))
@@ -1126,6 +1776,21 @@ class MainWindow(QMainWindow):
             rows.append((tr("prop.grass"), tr("prop.grass_val", n=grass["items"], t=grass["tris"], k=round(grass["keep"] * 100))))
         elif isinstance(grass, str):
             rows.append((tr("prop.grass"), grass))
+        props = sum(1 for I in r.get("instances", []) if I["kind"] == "prop")
+        if props:
+            rows.append((tr("prop.props"), tr("prop.props_val", n=props)))
+        sp = r.get("spawn")
+        if sp and "error" in sp:
+            rows.append((tr("prop.spawn"), sp["error"]))
+        elif sp:
+            rows.append((tr("prop.spawn"), tr("prop.spawn_val", n=sp["objects"], m=sp["models"])))
+        ps = r.get("particles")
+        if ps and ps.get("error"):
+            rows.append((tr("prop.particles"), ps["error"]))
+        elif ps:
+            self.v_gl.set_particles(ps["lib"])
+            rows.append((tr("prop.particles"), tr("prop.particles_val", n=ps["objects"], k=ps["known"]) if ps["lib"]
+                         else tr("prop.particles_nolib", n=ps["objects"])))
         rows += [(tr("prop.batches"), len(r["meshes"])), (tr("prop.verts"), r["verts"]), (tr("prop.tris"), r["tris"])]
         return rows
 
@@ -1137,6 +1802,8 @@ class MainWindow(QMainWindow):
         m = QMenu(self)
         m.addAction(tr("menu.unpack"), self.unpack_selected)
         n = nodes[0]
+        if len(nodes) == 1 and n.name.lower() == "level" and n.parent is not None and "level.geom" in (n.parent.children or {}):
+            m.addAction(tr("dc.menu"), lambda: self._decompile_level(n))
         if len(nodes) == 1:
             if n.is_archive or (n.is_dir and n.disk):
                 m.addAction(tr("menu.open_as_root"), lambda: self.open_path(n.materialize() if n.is_archive else n.disk))

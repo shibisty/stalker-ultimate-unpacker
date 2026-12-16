@@ -1,5 +1,6 @@
 """OpenGL view for models and levels (OpenGL 2.1, GLSL 1.20): textured batches, orbit and fly cameras.
 Textures are taken through a resolver (name -> DDS bytes) and uploaded a few per frame, DXT without decoding."""
+import ctypes
 import math
 import os
 import re
@@ -8,14 +9,16 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QColor, QImage, QMatrix4x4, QVector3D
+from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QAction, QActionGroup, QBrush, QColor, QFont, QImage, QMatrix4x4, QPainter, QPen, QPolygonF, QVector3D
 from PyQt6.QtOpenGL import (QOpenGLBuffer, QOpenGLShader, QOpenGLShaderProgram, QOpenGLTexture, QOpenGLVersionFunctionsFactory,
                             QOpenGLVersionProfile)
 from PyQt6.QtOpenGLWidgets import QOpenGLWidget
-from PyQt6.QtWidgets import QCheckBox, QHBoxLayout, QLabel, QProgressBar, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import (QDoubleSpinBox, QGridLayout, QHBoxLayout, QLabel, QMenu, QProgressBar, QPushButton, QToolButton,
+                             QVBoxLayout, QWidget)
 
 from ..core import dds, tga
+from . import scene as sc
 from . import theme
 from .i18n import tr
 
@@ -26,6 +29,7 @@ GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA = 0x0302, 0x0303
 GL_FRONT_AND_BACK, GL_LINE, GL_FILL = 0x0408, 0x1B01, 0x1B02
 
 GL_UNSIGNED_BYTE = 0x1401
+GL_POINTS, GL_SCISSOR_TEST, GL_POLYGON_OFFSET_LINE, GL_POLYGON_OFFSET_FILL = 0x0000, 0x0C11, 0x2A02, 0x8037
 
 VS = """#version 120
 attribute vec3 a_pos; attribute vec4 a_nor; attribute vec2 a_uv; attribute vec2 a_uv2; attribute vec4 a_light;
@@ -72,11 +76,12 @@ void main() {
   gl_FragColor = vec4(c.rgb * light, u_alpha > 0.0 ? c.a * u_alpha : 1.0);
 }
 """
-VERTEX = np.dtype([("p", "<f4", 3), ("n", "u1", 4), ("uv", "<f4", 2), ("uv2", "<f4", 2), ("l", "u1", 4)])   # 36 bytes
+VERTEX = sc.VERTEX
 SAMPLERS = ("u_tex", "u_lm", "u_det", "u_mask", "u_dt1", "u_dt2", "u_dt3")
-AREF_RE = re.compile(r"aref|leaf|flora|tree|fence|setka|grate|grid|wire|details|hair|lod", re.I)
-BLEND_RE = re.compile(r"glass|window|water|glow|flare|selflight_t|trans(?!f)|puddle|decal|wallmark", re.I)
-HIDE_RE = re.compile(r"(^|[\\/])(prop_fake|fake|sun_|nosun|black$|pfx_)|\$null|\$shadow", re.I)
+UNIFORMS = SAMPLERS + ("u_mvp", "u_color", "u_bright", "u_has_tex", "u_aref", "u_alpha", "u_lit", "u_dmode", "u_dscale",
+                       "u_has_lm", "u_lm_sun")
+GRASS_DIST = 150.0     # metres: grass further away is not drawn (the game fades it out much closer)
+UPLOAD_SLICE = 8 << 20
 DXT = {"DXT1": (QOpenGLTexture.TextureFormat.RGBA_DXT1, 8), "DXT3": (QOpenGLTexture.TextureFormat.RGBA_DXT3, 16),
        "DXT5": (QOpenGLTexture.TextureFormat.RGBA_DXT5, 16)}
 
@@ -87,19 +92,63 @@ _K = Qt.Key
 FLY_SCAN_WIN = {0x11: _K.Key_W, 0x1E: _K.Key_A, 0x1F: _K.Key_S, 0x20: _K.Key_D, 0x10: _K.Key_Q, 0x12: _K.Key_E, 0x2E: _K.Key_C}
 FLY_SCAN_XKB = {25: _K.Key_W, 38: _K.Key_A, 39: _K.Key_S, 40: _K.Key_D, 24: _K.Key_Q, 26: _K.Key_E, 54: _K.Key_C}
 FLY_VK_MAC = {13: _K.Key_W, 0: _K.Key_A, 1: _K.Key_S, 2: _K.Key_D, 12: _K.Key_Q, 14: _K.Key_E, 8: _K.Key_C}
+# edit keys on a selected object: G move, R rotate, T scale, X Y Z axes (also by their places on the keyboard)
+FLY_SCAN_WIN.update({0x22: _K.Key_G, 0x13: _K.Key_R, 0x14: _K.Key_T, 0x2D: _K.Key_X, 0x15: _K.Key_Y, 0x2C: _K.Key_Z})
+FLY_SCAN_XKB.update({42: _K.Key_G, 27: _K.Key_R, 28: _K.Key_T, 53: _K.Key_X, 29: _K.Key_Y, 52: _K.Key_Z})
+FLY_VK_MAC.update({5: _K.Key_G, 15: _K.Key_R, 17: _K.Key_T, 7: _K.Key_X, 16: _K.Key_Y, 6: _K.Key_Z})
 # Qt has no key codes for Cyrillic letters: key() is the upper-case letter's code point (ЙЦУКЕН places of QWE.. ; Ukrainian І is on S)
 FLY_CYRILLIC = {ord(c): k for c, k in (("Ц", _K.Key_W), ("Ф", _K.Key_A), ("Ы", _K.Key_S), ("І", _K.Key_S), ("В", _K.Key_D),
-                                       ("Й", _K.Key_Q), ("У", _K.Key_E), ("С", _K.Key_C))}
+                                       ("Й", _K.Key_Q), ("У", _K.Key_E), ("С", _K.Key_C), ("П", _K.Key_G), ("К", _K.Key_R),
+                                       ("Е", _K.Key_T), ("Ч", _K.Key_X), ("Н", _K.Key_Y), ("Я", _K.Key_Z))}
+GL_LEQUAL, GL_ALWAYS = 0x0203, 0x0207
+INSPECTOR_W = 400
+AXIS_COLORS = {"x": QColor(230, 70, 80), "y": QColor(120, 200, 60), "z": QColor(70, 130, 240)}
+GIZMO_PX = 90           # gizmo size on screen
+CUBE_PX = 34            # half size of the navigation cube
+AI_DIST = 220.0         # AI nodes are drawn within this distance (millions of points further away are noise)
+# navigation cube faces: X-Ray axis direction of the face -> (label key, camera yaw, pitch) looking at that face
+CUBE_FACES = {(0, 1, 0): ("cube.top", 0.0, -1.5697), (0, -1, 0): ("cube.bottom", 0.0, 1.5697),
+              (0, 0, -1): ("cube.front", 0.0, 0.0), (0, 0, 1): ("cube.back", math.pi, 0.0),
+              (-1, 0, 0): ("cube.left", math.pi / 2, 0.0), (1, 0, 0): ("cube.right", -math.pi / 2, 0.0)}
+
+
+class Camera:
+    """One view's camera: position (GL space: X-Ray with Z flipped), yaw, pitch, perspective or orthographic."""
+    __slots__ = ("eye", "yaw", "pitch", "ortho", "osize", "face")
+
+    def __init__(self, eye=None, yaw=0.6, pitch=0.3, ortho=False, osize=50.0):
+        self.eye = QVector3D(eye) if eye is not None else QVector3D()
+        self.yaw, self.pitch, self.ortho, self.osize, self.face = yaw, pitch, ortho, osize, None
+HL_COLOR = (1.0, 0.62, 0.1)
+
+
+from ..core.xform import compose, decompose, hpb_matrix, matrix_hpb  # noqa: E402,F401  (kept importable from here)
+
 
 class GLView(QOpenGLWidget):
+    eye = property(lambda s: s.cams[s.act].eye, lambda s, v: setattr(s.cams[s.act], "eye", QVector3D(v)))
+    yaw = property(lambda s: s.cams[s.act].yaw, lambda s, v: setattr(s.cams[s.act], "yaw", v))
+    pitch = property(lambda s: s.cams[s.act].pitch, lambda s, v: setattr(s.cams[s.act], "pitch", v))
+    overlayRequested = pyqtSignal(str, bool)   # "ai" / "cform": the view wants (True) or drops (False) that layer
+    selectionChanged = pyqtSignal(object)     # the selected instance dict, or None
+    sceneEdited = pyqtSignal()                 # an instance moved, turned or scaled
+    exportRequested = pyqtSignal()
+    recomputeRequested = pyqtSignal(str)       # "collision", "ai", "graph", "light", "all"
+    decompileRequested = pyqtSignal()
+
     def __init__(self):
         super().__init__()
         self.ok = True          # False after a failed GL start: the caller falls back to the software view
         self.error = ""
         self.f = None
         self.prog = None
-        self._cpu = []          # batches waiting for upload
-        self._gpu = []          # uploaded batches
+        self._scene = None      # scene.build() result: arrays (until uploaded), batches, cells, instances
+        self._gpu = []          # batches on the card (all in one VBO + IBO)
+        self._vbo = self._ibo = None
+        self._up = None         # upload in progress: [array, buffer, offset] pairs
+        self._loc = {}          # uniform locations
+        self._mde = self._de = None   # glMultiDrawElements / glDrawElements through ctypes (byte offsets into the IBO)
+        self.stats = {"draws": 0, "cells": 0}
         self._dirty = False
         self._tex = {}          # name -> QOpenGLTexture | None
         self._pending = []
@@ -107,8 +156,15 @@ class GLView(QOpenGLWidget):
         self.mode = "orbit"
         self.center = QVector3D()
         self.radius = 1.0
-        self.yaw, self.pitch, self.dist = 0.6, 0.3, 3.0
-        self.eye = QVector3D()
+        self.cams = [Camera() for _ in range(4)]
+        self.act = 0              # the active view (keys and the inspector act on its camera)
+        self.views_n = 1
+        self.gizmo_mode = "move"
+        self.overlays = {}        # "ai" / "cform" -> CPU data + GPU buffers
+        self.show_overlay = {"ai": False, "cform": False}
+        self._cube_hits, self._label_hits, self._gizmo_hits = {}, {}, {}
+        self.dist = 3.0
+        self.yaw, self.pitch = 0.6, 0.3
         self.speed = 10.0
         self.wire = False
         self.textured = True
@@ -124,9 +180,15 @@ class GLView(QOpenGLWidget):
         self._move = QTimer(self)
         self._move.setInterval(16)
         self._move.timeout.connect(self._fly_step)
+        # particles of the level, played around the camera (see set_particles)
+        self.ps_lib, self.ps_on, self.ps_live, self.ps_prog, self.ps_vbo, self.ps_tex = None, True, {}, None, None, {}
+        self.ps_time = time.monotonic()
+        self._ps_timer = QTimer(self)
+        self._ps_timer.setInterval(33)
+        self._ps_timer.timeout.connect(self._ps_tick)
         self._pool = ThreadPoolExecutor(max_workers=max(2, min(6, (os.cpu_count() or 4) - 1)))
         self._futures = []
-        self._upq, self._names, self._up_total, self._tex_total = [], [], 0, 0
+        self._names, self._up_total, self._tex_total = [], 0, 0
         self._gen = 0
         self._last_paint = 0.0
         self._loader = QTimer(self)
@@ -134,27 +196,93 @@ class GLView(QOpenGLWidget):
         self._loader.timeout.connect(self._load_textures)
         lay = QVBoxLayout(self)
         bar = QHBoxLayout()
-        self.cb_wire = QCheckBox(tr("view.wire"))
-        self.cb_wire.toggled.connect(self._set_wire)
-        self.cb_tex = QCheckBox(tr("view.textures"))
-        self.cb_tex.setChecked(True)
-        self.cb_tex.toggled.connect(self._set_tex)
-        self.cb_light = QCheckBox(tr("view.lighting"))
-        self.cb_det = QCheckBox(tr("view.detail"))
-        self.cb_grass = QCheckBox(tr("view.grass"))
-        for cb, attr in ((self.cb_light, "lighting"), (self.cb_det, "detail"), (self.cb_grass, "grass")):
-            cb.setChecked(True)
-            cb.toggled.connect(lambda v, a=attr: (setattr(self, a, v), self.update()))
-        self.level_boxes = (self.cb_light, self.cb_det, self.cb_grass)
+        bar.setSpacing(4)
+        style = "QToolButton, QPushButton { color:#e8ecf0; background:rgba(20,24,28,170); padding:2px 8px; border-radius:3px; border: none; }" \
+                "QToolButton:checked, QPushButton:checked { background:rgba(60,120,200,210); }" \
+                "QToolButton::menu-indicator { subcontrol-position: right center; }"
+        # what is drawn: one menu of switches
+        self.view_btn = QToolButton()
+        self.view_btn.setText(tr("view.menu") + " ▾")
+        self.view_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        vm = QMenu(self)
+        self.view_actions = {}
+
+        def switch(key, label, value, fn):
+            a = QAction(label, self)
+            a.setCheckable(True)
+            a.setChecked(value)
+            a.toggled.connect(fn)
+            vm.addAction(a)
+            self.view_actions[key] = a
+            return a
+        switch("wire", tr("view.wire"), False, self._set_wire)
+        switch("tex", tr("view.textures"), True, self._set_tex)
+        for key, label, attr in (("light", tr("view.lighting"), "lighting"), ("detail", tr("view.detail"), "detail"),
+                                 ("grass", tr("view.grass"), "grass")):
+            switch(key, label, True, lambda v, a=attr: (setattr(self, a, v), self.update()))
+        vm.addSeparator()
+        switch("ai", tr("view.ai"), False, lambda v: self._toggle_overlay("ai", v))
+        switch("cform", tr("view.cform"), False, lambda v: self._toggle_overlay("cform", v))
+        switch("particles", tr("view.particles"), True, self._set_particles_on)
+        self.view_btn.setMenu(vm)
+        self.level_actions = [self.view_actions[k] for k in ("light", "detail", "grass", "ai", "cform", "particles")]
+        # 1 - 4 views
+        self.layout_btn = QToolButton()
+        self.layout_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        lm = QMenu(self)
+        grp = QActionGroup(self)
+        for n in (1, 2, 3, 4):
+            a = QAction(tr("view.layout", n=n), self)
+            a.setCheckable(True)
+            a.setChecked(n == 1)
+            a.triggered.connect(lambda _c=False, n=n: self.set_views(n))
+            grp.addAction(a)
+            lm.addAction(a)
+        self.layout_btn.setMenu(lm)
+        self.layout_btn.setText(tr("view.layout", n=1) + " ▾")
+        # gizmo: move / rotate / scale
+        self.gizmo_btns = {}
+        ggrp = QActionGroup(self)
+        for key, sym in (("move", "✥"), ("rotate", "⟳"), ("scale", "⤢")):
+            b = QToolButton()
+            a = QAction(sym, self)
+            a.setCheckable(True)
+            a.setChecked(key == "move")
+            a.setToolTip(tr("giz." + key))
+            a.triggered.connect(lambda _c=False, k=key: self._set_gizmo(k))
+            ggrp.addAction(a)
+            b.setDefaultAction(a)
+            self.gizmo_btns[key] = b
+        # recompute: the button does everything, its menu one step
+        self.rc_btn = QToolButton()
+        self.rc_btn.setText(tr("rc.button"))
+        self.rc_btn.setToolTip(tr("rc.all_tip"))
+        self.rc_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.rc_btn.clicked.connect(lambda: self.recomputeRequested.emit("all"))
+        rm = QMenu(self)
+        self.rc_actions = {}
+        for key in ("all", "collision", "ai", "graph", "light"):
+            a = rm.addAction(tr("rc." + key))
+            a.setToolTip(tr("rc." + key + "_tip"))
+            a.triggered.connect(lambda _c=False, k=key: self.recomputeRequested.emit(k))
+            self.rc_actions[key] = a
+            if key == "all":
+                rm.addSeparator()
+        rm.setToolTipsVisible(True)
+        self.rc_btn.setMenu(rm)
         self.hint = QLabel("")
         self.hint.setWordWrap(True)
-        for w in (self.cb_wire, self.cb_tex, self.cb_light, self.cb_det, self.cb_grass, self.hint):
-            w.setStyleSheet("color:#e8ecf0; background:rgba(20,24,28,150); padding:2px 6px; border-radius:3px;")
+        self.hint.setStyleSheet("color:#e8ecf0; background:rgba(20,24,28,150); padding:2px 6px; border-radius:3px;")
+        # compiled level or its decompiled SDK scene
+        self.source_btn = QToolButton()
+        self.source_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.source_btn.hide()
+        self._source_switch = None
+        self.edit_widgets = [self.layout_btn, self.rc_btn] + list(self.gizmo_btns.values())
+        for w in [self.view_btn, self.source_btn] + self.edit_widgets:
+            w.setStyleSheet(style)
             w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        bar.addWidget(self.cb_wire)
-        bar.addWidget(self.cb_tex)
-        for cb in self.level_boxes:
-            bar.addWidget(cb)
+            bar.addWidget(w)
         bar.addStretch(1)
         lay.addLayout(bar)
         lay.addStretch(1)
@@ -173,6 +301,117 @@ class GLView(QOpenGLWidget):
         self.busy_box.hide()
         lay.addWidget(self.busy_box)
         lay.addWidget(self.hint)
+        # selection: the picked instance, its highlight, the edit in progress, undo
+        self.sel = None
+        self._hl = None             # (IBO, element count) of the selected instance's triangles
+        self._hl_dirty = False
+        self._tris = {}             # instance -> its triangles (global ids)
+        self._upd = set()           # instances whose vertices must go to the card
+        self._op = None             # {"mode": move/rotate/scale, "axis", "m0", "x0", "hit0"}
+        self.undo = []
+        self.edited = set()         # instances changed since the scene was loaded
+        self._press = None
+        self.inspector = self._make_inspector()
+        lay.insertWidget(1, self.inspector, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+
+    # ------------------------------------------------------------------ selection panel
+    def _make_inspector(self):
+        w = QWidget()
+        w.setObjectName("inspector")
+        w.setStyleSheet("#inspector { background: rgba(20,24,28,200); border-radius: 4px; } "
+                        "QLabel { color: #e8ecf0; } QDoubleSpinBox { min-width: 74px; } QPushButton { padding: 2px 8px; }")
+        g = QGridLayout(w)
+        g.setContentsMargins(8, 6, 8, 6)
+        g.setHorizontalSpacing(4)
+        w.setFixedWidth(INSPECTOR_W)
+        self.ins_title = QLabel("")
+        self.ins_sub = QLabel("")
+        self.ins_sub.setStyleSheet("color: #aab4be;")
+        g.addWidget(self.ins_title, 0, 0, 1, 4)
+        g.addWidget(self.ins_sub, 1, 0, 1, 4)
+        self.ins_spin = {}
+        rows = (("pos", tr("sel.pos"), -100000, 100000, 0.05, 3), ("rot", tr("sel.rot"), -360, 360, 1.0, 2),
+                ("scale", tr("sel.scale"), 0.001, 1000, 0.01, 3))
+        for r, (key, label, lo, hi, step, dec) in enumerate(rows, 2):
+            g.addWidget(QLabel(label), r, 0)
+            for c in range(3):
+                sb = QDoubleSpinBox()
+                sb.setRange(lo, hi)
+                sb.setSingleStep(step)
+                sb.setDecimals(dec)
+                sb.setKeyboardTracking(False)
+                sb.valueChanged.connect(self._spin_edit)
+                g.addWidget(sb, r, c + 1)
+                self.ins_spin[key, c] = sb
+        bar = QHBoxLayout()
+        self.ins_reset = QPushButton(tr("sel.reset"))
+        self.ins_reset.clicked.connect(self.reset_selected)
+        self.ins_undo = QPushButton(tr("sel.undo"))
+        self.ins_undo.clicked.connect(self.undo_last)
+        bar.addWidget(self.ins_reset)
+        bar.addWidget(self.ins_undo)
+        bar.addStretch(1)
+        g.addLayout(bar, 5, 0, 1, 4)
+        self.ins_help = QLabel(tr("sel.keys"))
+        self.ins_help.setWordWrap(True)
+        self.ins_help.setStyleSheet("color: #aab4be;")
+        g.addWidget(self.ins_help, 6, 0, 1, 4)
+        for x in w.findChildren(QWidget):
+            if not isinstance(x, QDoubleSpinBox):
+                x.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        w.hide()
+        self._filling = False
+        return w
+
+    def _fill_inspector(self):
+        I = self.instance()
+        if I is None:
+            self.inspector.hide()
+            return
+        self._filling = True
+        pos, hpb, sc_ = decompose(I["matrix"])
+        for c in range(3):
+            self.ins_spin["pos", c].setValue(float(pos[c]))
+            self.ins_spin["rot", c].setValue(math.degrees(hpb[c]))
+            self.ins_spin["scale", c].setValue(float(sc_[c]))
+            self.ins_spin["scale", c].setEnabled(I.get("kind") != "spawn")
+        self._filling = False
+        title, sub = self.describe(I)
+        fm = self.ins_title.fontMetrics()
+        room = (max(self.inspector.width(), 200) if getattr(self, "_docked", False) else INSPECTOR_W) - 20
+        self.ins_title.setText(fm.elidedText(title, Qt.TextElideMode.ElideRight, room))
+        self.ins_sub.setText(fm.elidedText(sub, Qt.TextElideMode.ElideMiddle, room))
+        self.ins_sub.setVisible(bool(sub))
+        self.inspector.setToolTip(f"{title}\n{sub}".strip())
+        hf = self.ins_help.fontMetrics()
+        self.ins_help.setMinimumHeight(hf.boundingRect(0, 0, (max(self.inspector.width(), 200) if getattr(self, "_docked", False)
+                                                              else INSPECTOR_W) - 28, 2000, int(Qt.TextFlag.TextWordWrap),
+                                                       self.ins_help.text()).height() + 4)
+        self.inspector.show()
+        lay = self.inspector.layout()
+        wid = max(self.inspector.width(), 200) if getattr(self, "_docked", False) else INSPECTOR_W
+        h = lay.totalHeightForWidth(wid) if hasattr(lay, "totalHeightForWidth") else lay.heightForWidth(wid)
+        self.inspector.setFixedHeight(max(h, self.inspector.sizeHint().height()))
+
+    @staticmethod
+    def describe(I):
+        """-> (title, second line) of an instance."""
+        if I.get("kind") == "sdk":
+            return I.get("name", ""), (I.get("visual") or "").replace("\\", "/")
+        if I.get("kind") == "spawn":
+            return f"{I.get('name', '')} · {I.get('section', '')}", (I.get("visual") or "").replace("\\", "/")
+        tex = ", ".join(t.replace("\\", "/") for t in I.get("textures", [])[:3])
+        return tr("sel.prop", n=I["id"], m=I.get("model", 0), c=I.get("copies", 1)), tex
+
+    def _spin_edit(self, _v=None):
+        I = self.instance()
+        if I is None or self._filling:
+            return
+        pos = [self.ins_spin["pos", c].value() for c in range(3)]
+        hpb = [math.radians(self.ins_spin["rot", c].value()) for c in range(3)]
+        scl = [self.ins_spin["scale", c].value() for c in range(3)]
+        self.undo.append((self.sel, I["matrix"].copy()))
+        self.set_matrix(self.sel, compose(pos, hpb, scl))
 
     def _set_wire(self, v):
         self.wire = v
@@ -184,46 +423,10 @@ class GLView(QOpenGLWidget):
 
     # ------------------------------------------------------------------ scene
     @staticmethod
-    def prepare_scene(meshes):
-        """Any thread: meshes -> vertex and index arrays ready for the card, sorted for drawing (opaque, alpha-tested,
-        blended). meshes: [{pos (N,3), nor (N,3), uv (N,2), idx (M,3), texture, shader, ...}]"""
-        cpu = []
-        lo = np.array([np.inf] * 3)
-        hi = -lo
-        fix = lambda t: (t or "").replace("\\", "/").lower()  # noqa: E731
-        for m in meshes:
-            if not len(m["idx"]) or not len(m["pos"]):
-                continue
-            if HIDE_RE.search(m.get("texture", "")) or HIDE_RE.search(m.get("shader", "")):
-                continue
-            n = len(m["pos"])
-            v = np.zeros(n, VERTEX)
-            v["p"], v["uv"] = m["pos"], m["uv"]
-            v["n"][:, :3] = np.clip(m["nor"] * 127.5 + 127.5, 0, 255)
-            v["n"][:, 3] = m["sun"] if "sun" in m else 255
-            v["uv2"] = m["uv2"] if m.get("uv2") is not None else m["uv"]
-            if "light" in m:
-                v["l"] = m["light"]
-            else:
-                v["l"][:, 3] = 255
-            idx = np.ascontiguousarray(m["idx"], np.uint32).reshape(-1)
-            idx = idx[: len(idx) // 3 * 3]
-            tag = m.get("shader", "") + " " + m.get("texture", "")
-            kind = 2 if BLEND_RE.search(tag) else 1 if AREF_RE.search(tag) else 0
-            layers = [fix(t) for t in m.get("layers") or []]
-            tex = [fix(m.get("texture")), fix(m.get("lmap")), fix(m.get("detail")) or (layers[0] if layers else ""), fix(m.get("mask"))] + \
-                  (layers[1:4] if len(layers) == 4 else ["", "", ""])
-            if layers:
-                tex[2] = layers[0]
-            cpu.append({"v": v.tobytes(), "i": idx.tobytes(), "count": len(idx), "tex": tex, "kind": kind, "lit": "light" in m,
-                        "grass": bool(m.get("grass")), "lm_sun": 1.0 if m.get("lm_sun", True) else 0.0,
-                        "dscale": float(m.get("dscale") or 1.0), "dmode": 2 if (len(layers) == 4 and tex[3]) else 1 if tex[2] else 0})
-            lo = np.minimum(lo, m["pos"].min(0))
-            hi = np.maximum(hi, m["pos"].max(0))
-        cpu.sort(key=lambda c: c["kind"])
-        if not cpu:
-            lo, hi = np.zeros(3), np.ones(3)
-        return {"cpu": cpu, "lo": lo, "hi": hi}
+    def prepare_scene(meshes, instances=None):
+        """Any thread: meshes -> one vertex and one index array, batches sorted for drawing, the cell grid
+        (see scene.build)."""
+        return sc.build(meshes, instances)
 
     def set_scene(self, meshes, resolver=None, mode="orbit"):
         self.set_prepared(self.prepare_scene(meshes), resolver, mode)
@@ -232,22 +435,47 @@ class GLView(QOpenGLWidget):
         """GUI thread: a scene from prepare_scene. Buffers go to the card over several frames (see _upload)."""
         self.resolver = resolver
         self.mode = mode
-        self._cpu = prep["cpu"]
+        self._scene = prep
+        self.ps_live, self.ps_tex, self.ps_lib = {}, {}, None
+        self._ps_timer.stop()
         lo, hi = prep["lo"], prep["hi"]
         c = (lo + hi) / 2
         self.center = QVector3D(float(c[0]), float(c[1]), float(-c[2]))   # GL space: Z is flipped
         self.radius = float(np.linalg.norm(hi - lo) / 2) or 1.0
+        self.act = 0
         if mode == "orbit":
+            self.cams[0] = Camera()
             self.yaw, self.pitch, self.dist = 0.6, 0.25, self.radius * 2.6
         else:
-            # overview from outside, looking down at the middle of the level
-            self.yaw, self.pitch = 0.6, -0.6
-            cp = math.cos(self.pitch)
-            self.eye = self.center - QVector3D(math.sin(self.yaw) * cp, math.sin(self.pitch), -math.cos(self.yaw) * cp) * (self.radius * 1.1)
+            # overview from outside, looking down at the middle of the level; the other views: top, front, side
+            r = self.radius
+            self.cams = [Camera(yaw=0.6, pitch=-0.6), Camera(yaw=0.0, pitch=-1.5697, ortho=True, osize=r * 0.6),
+                         Camera(yaw=0.0, pitch=0.0, ortho=True, osize=r * 0.4), Camera(yaw=-math.pi / 2, pitch=0.0, ortho=True, osize=r * 0.4)]
+            self.cams[1].face, self.cams[2].face, self.cams[3].face = "cube.top", "cube.front", "cube.right"
+            for k, cam in enumerate(self.cams):
+                cp = math.cos(cam.pitch)
+                d = QVector3D(math.sin(cam.yaw) * cp, math.sin(cam.pitch), -math.cos(cam.yaw) * cp)
+                cam.eye = self.center - d * (r * (1.1 if k == 0 else 1.5))
             self.speed = max(self.radius / 12, 3.0)
         self.hint.setText(tr("view.model_hint") if mode == "orbit" else tr("view.fly_hint"))
-        for cb in self.level_boxes:
-            cb.setVisible(mode == "fly")
+        for a in self.level_actions:
+            a.setVisible(mode == "fly")
+        for w in self.edit_widgets:
+            w.setVisible(mode == "fly")
+        self.source_btn.hide()
+        self.rc_btn.setVisible(mode == "fly" and bool(prep.get("instances")))
+        for k in list(self.overlays):
+            self._drop_overlay(k)
+        self.overlays = {}
+        for k in ("ai", "cform"):
+            self.view_actions[k].blockSignals(True)
+            self.view_actions[k].setChecked(False)
+            self.view_actions[k].blockSignals(False)
+            self.show_overlay[k] = False
+        self.sel, self._op, self.undo, self.edited, self._tris, self._upd = None, None, [], set(), {}, set()
+        self._hl_dirty = True
+        self.inspector.hide()
+        self.set_recompute_state({})
         self._dirty = True
         self.update()
 
@@ -278,14 +506,18 @@ class GLView(QOpenGLWidget):
 
     def _release(self):
         self.makeCurrent()
-        for b in self._gpu:
-            b["vbo"].destroy()
-            b["ibo"].destroy()
+        self._drop_buffers()
         for t in self._tex.values():
             if t:
                 t.destroy()
         self._gpu, self._tex = [], {}
         self.doneCurrent()
+
+    def _drop_buffers(self):
+        for b in (self._vbo, self._ibo):
+            if b is not None:
+                b.destroy()
+        self._vbo = self._ibo = None
 
     def keep_camera(self):
         """Camera state, to restore after the scene is rebuilt (grass added later)."""
@@ -295,49 +527,73 @@ class GLView(QOpenGLWidget):
         self.mode, self.eye, self.yaw, self.pitch, self.dist, self.center, self.speed = st
         self.update()
 
+    def _gl_draw_funcs(self):
+        """glDrawElements / glMultiDrawElements with byte offsets into the bound IBO (PyQt's own wrappers only take
+        client arrays), called through ctypes at the addresses the context gives."""
+        if self._de is not None:
+            return
+        F = ctypes.WINFUNCTYPE if sys.platform == "win32" else ctypes.CFUNCTYPE
+        ctx = self.context()
+        a = ctx.getProcAddress(b"glDrawElements")
+        self._de = F(None, ctypes.c_uint, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p)(int(a)) if a else None
+        m = ctx.getProcAddress(b"glMultiDrawElements")
+        self._mde = F(None, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_int)(int(m)) if m else None
+
     def _upload(self):
-        """Called from paintGL. A new scene: the old buffers and textures go away; then the batches are sent to the card
-        a slice per frame (~25 ms), so a level of millions of triangles does not freeze the window."""
+        """Called from paintGL. A new scene: the old buffers and textures go away; the vertex and index arrays go to
+        the card a slice per frame (~25 ms), so a level of millions of triangles does not freeze the window."""
         if self._dirty:
-            for b in self._gpu:
-                b["vbo"].destroy()
-                b["ibo"].destroy()
+            self._drop_buffers()
             for t in self._tex.values():   # textures of the previous scene (lightmap names repeat between levels)
                 if t:
                     t.destroy()
             self._gpu, self._tex, self._futures, self._pending = [], {}, [], []
             self._gen += 1
-            self._upq, self._names = self._cpu, []
-            self._up_total = len(self._upq)
-            self._cpu = []
+            self._names = []
             self._dirty = False
+            sc_ = self._scene
+            self._up = None
+            if sc_ is not None and len(sc_["i"]):
+                self._vbo = QOpenGLBuffer(QOpenGLBuffer.Type.VertexBuffer)
+                self._ibo = QOpenGLBuffer(QOpenGLBuffer.Type.IndexBuffer)
+                jobs = []
+                for buf, arr in ((self._vbo, sc_["v"]), (self._ibo, sc_["i"])):
+                    buf.create()
+                    buf.setUsagePattern(QOpenGLBuffer.UsagePattern.DynamicDraw if buf is self._vbo else QOpenGLBuffer.UsagePattern.StaticDraw)
+                    buf.bind()
+                    buf.allocate(arr.nbytes)
+                    jobs.append([memoryview(arr.view(np.uint8).reshape(-1)), buf, 0])
+                self._up = jobs
+                self._up_total = sum(len(j[0]) for j in jobs)
         end = time.time() + 0.025
-        while self._upq and time.time() < end:
-            c = self._upq.pop(0)
-            vbo = QOpenGLBuffer(QOpenGLBuffer.Type.VertexBuffer)
-            vbo.create()
-            vbo.bind()
-            vbo.allocate(c["v"], len(c["v"]))
-            ibo = QOpenGLBuffer(QOpenGLBuffer.Type.IndexBuffer)
-            ibo.create()
-            ibo.bind()
-            ibo.allocate(c["i"], len(c["i"]))
-            g = dict(c)
-            del g["v"], g["i"]
-            g.update(vbo=vbo, ibo=ibo)
-            self._gpu.append(g)
-            for t in c["tex"]:
-                if t and t not in self._names:
-                    self._names.append(t)
-        if self._upq:
-            self._busy(tr("load.gpu"), self._up_total - len(self._upq), self._up_total)
+        while self._up and time.time() < end:
+            data, buf, off = self._up[0]
+            n = min(UPLOAD_SLICE, len(data) - off)
+            buf.bind()
+            buf.write(off, data[off:off + n].tobytes(), n)
+            self._up[0][2] += n
+            if self._up[0][2] >= len(data):
+                self._up.pop(0)
+        if self._up:
+            done = self._up_total - sum(len(j[0]) - j[2] for j in self._up)
+            self._busy(tr("load.gpu"), done >> 20, self._up_total >> 20)
             QTimer.singleShot(0, self.update)
-        else:
-            names, self._names = self._names, []
+            return
+        if self._scene is not None and not self._gpu and self._vbo is not None:
+            self._gpu = self._scene["batches"]
+            if self.mode != "fly":   # models: the arrays are not needed after the upload (levels keep them for picking)
+                self._scene["v"] = self._scene["v"][:0]
+            names = []
+            for b in self._gpu:
+                for t in b["tex"]:
+                    if t and t not in names:
+                        names.append(t)
             if names and self.resolver:
                 self._start_loading(names)
             else:
                 self._busy(None)
+        elif not self._futures:
+            self._busy(None)
 
     def _busy(self, text, done=0, total=0):
         """The progress line at the bottom of the view: sending to the card, loading textures."""
@@ -460,54 +716,199 @@ class GLView(QOpenGLWidget):
             self._loader.stop()
             self._busy(None)
 
-    def _matrices(self):
-        w, h = max(1, self.width()), max(1, self.height())
+    # ---- views and cameras
+    def _rects(self):
+        """Views in widget coordinates: 1 whole, 2 side by side, 3 one left + two right, 4 a 2 x 2 grid."""
+        w, h = max(2, self.width()), max(2, self.height())
+        n = self.views_n if self.mode == "fly" else 1
+        hw, hh = w // 2, h // 2
+        if n == 1:
+            return [(0, 0, w, h)]
+        if n == 2:
+            return [(0, 0, hw, h), (hw, 0, w - hw, h)]
+        if n == 3:
+            return [(0, 0, hw, h), (hw, 0, w - hw, hh), (hw, hh, w - hw, h - hh)]
+        return [(0, 0, hw, hh), (hw, 0, w - hw, hh), (0, hh, hw, h - hh), (hw, hh, w - hw, h - hh)]
+
+    def _view_at(self, x, y):
+        for i, (rx, ry, rw, rh) in enumerate(self._rects()):
+            if rx <= x < rx + rw and ry <= y < ry + rh:
+                return i
+        return self.act
+
+    def set_views(self, n):
+        self.views_n = max(1, min(4, int(n)))
+        self.act = min(self.act, self.views_n - 1)
+        self.layout_btn.setText(tr("view.layout", n=self.views_n) + " ▾")
+        self.update()
+
+    def _set_gizmo(self, key):
+        self.gizmo_mode = key
+        self.update()
+
+    def _cam_up(self, cam):
+        """Up of a camera; straight down or up the world's up is undefined, so the heading gives it."""
+        if abs(cam.pitch) > 1.5:
+            return QVector3D(math.sin(cam.yaw), 0, -math.cos(cam.yaw)) * (1 if cam.pitch < 0 else -1)
+        return QVector3D(0, 1, 0)
+
+    def _matrices(self, i=None):
+        i = self.act if i is None else i
+        rects = self._rects()
+        rx, ry, w, h = rects[min(i, len(rects) - 1)]
+        w, h = max(1, w), max(1, h)
+        cam = self.cams[i]
         proj, view = QMatrix4x4(), QMatrix4x4()
         if self.mode == "orbit":
-            cp = math.cos(self.pitch)
-            eye = self.center + QVector3D(math.sin(self.yaw) * cp, math.sin(self.pitch), math.cos(self.yaw) * cp) * self.dist
+            cp = math.cos(cam.pitch)
+            eye = self.center + QVector3D(math.sin(cam.yaw) * cp, math.sin(cam.pitch), math.cos(cam.yaw) * cp) * self.dist
             proj.perspective(40.0, w / h, max(self.dist * 0.01, self.radius * 0.002), self.dist + self.radius * 20)
             view.lookAt(eye, self.center, QVector3D(0, 1, 0))
         else:
-            proj.perspective(60.0, w / h, 0.1, max(self.radius * 6, 3000.0))
-            view.lookAt(self.eye, self.eye + self._dir(), QVector3D(0, 1, 0))
+            far = max(self.radius * 6, 3000.0)
+            if cam.ortho:
+                a = w / h
+                proj.ortho(-cam.osize * a, cam.osize * a, -cam.osize, cam.osize, -far, far)
+            else:
+                proj.perspective(60.0, w / h, 0.1, far)
+            view.lookAt(cam.eye, cam.eye + self._dir(cam), self._cam_up(cam))
         model = QMatrix4x4()
         model.scale(1, 1, -1)   # X-Ray is left-handed
         return proj * view * model
 
-    def _dir(self):
-        cp = math.cos(self.pitch)
-        return QVector3D(math.sin(self.yaw) * cp, math.sin(self.pitch), -math.cos(self.yaw) * cp)
+    def _dir(self, cam=None):
+        cam = cam or self.cams[self.act]
+        cp = math.cos(cam.pitch)
+        return QVector3D(math.sin(cam.yaw) * cp, math.sin(cam.pitch), -math.cos(cam.yaw) * cp)
+
+    def view_face(self, i, face):
+        """A view looks at the scene from a side of the navigation cube (orthographic), at what it looked at."""
+        cam = self.cams[i]
+        for key, (label, yaw, pitch) in CUBE_FACES.items():
+            if label == face:
+                dist = cam.osize / math.tan(math.radians(30)) if cam.ortho else 30.0
+                target = cam.eye + self._dir(cam) * dist
+                cam.yaw, cam.pitch, cam.ortho, cam.face = yaw, pitch, True, face
+                cam.osize = dist * math.tan(math.radians(30))
+                cam.eye = target - self._dir(cam) * max(dist, self.radius * 1.5)
+                self.update()
+                return
+
+    def toggle_ortho(self, i):
+        cam = self.cams[i]
+        if cam.ortho:
+            dist = cam.osize / math.tan(math.radians(30))
+            target = cam.eye + self._dir(cam) * max(dist, self.radius * 1.5)
+            cam.ortho, cam.face = False, None
+            cam.eye = target - self._dir(cam) * dist
+        else:
+            cam.ortho, cam.osize = True, 30.0 * math.tan(math.radians(30))
+        self.update()
+
+    def project(self, P, i):
+        """X-Ray point -> widget coordinates in view i, or None behind the camera."""
+        rx, ry, w, h = self._rects()[i]
+        m = self._matrices(i)
+        c = np.array(m.data(), np.float64).reshape(4, 4).T @ np.array([P[0], P[1], P[2], 1.0])
+        if c[3] <= 1e-6:
+            return None
+        return QPointF(rx + (c[0] / c[3] * 0.5 + 0.5) * w, ry + (0.5 - c[1] / c[3] * 0.5) * h)
+
+    def _u(self, name, value):
+        """A uniform by its cached location, set only when it changes (hundreds of batches per frame)."""
+        last = self._uval.get(name)
+        if last is not None and last == value:
+            return
+        self._uval[name] = value
+        self.prog.setUniformValue(self._loc[name], value)
+
+    def _visible(self, mvp, cam=None, sc_=None):
+        """Cells in view (and near enough for grass); None draws everything (a model: one cell)."""
+        sc_ = self._scene if sc_ is None else sc_
+        if sc_ is None or len(sc_["boxes"]) <= 1:
+            return None, None
+        m = np.array(mvp.data(), np.float64).reshape(4, 4).T     # Qt keeps it column-major
+        vis = sc.visible_cells(sc.frustum_planes(m), sc_["boxes"]) & ~sc_["empty"]
+        cam = cam or self.cams[self.act]
+        eye = np.array([cam.eye.x(), cam.eye.y(), -cam.eye.z()]) if self.mode == "fly" and not cam.ortho else None
+        near = sc.near_cells(eye, sc_["boxes"], GRASS_DIST) & vis if eye is not None else vis
+        return vis, near
 
     def paintGL(self):
         f = self.f
         if not self.ok or f is None:
             return
-        if self._dirty or self._upq:
+        if self._dirty or self._up or (self._scene is not None and not self._gpu and self._vbo is not None):
             self._upload()
         bg = QColor(theme.palette()["bg"])
         if self.mode == "fly" and self.lighting and not self.wire and self._gpu:
             bg = QColor(138, 158, 178)   # daylight sky behind a lit level
+        dpr = self.devicePixelRatioF()
+        f.glViewport(0, 0, int(self.width() * dpr), int(self.height() * dpr))
         f.glClearColor(bg.redF(), bg.greenF(), bg.blueF(), 1.0)
         f.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
-        if not self._gpu or self._upq:
+        if not self._gpu or self._up:
             return   # the scene is drawn once it is all on the card: slices go faster without redrawing a half scene
+        self._gl_draw_funcs()
+        self._flush_edits()
+        self._upload_overlays()
+        rects = self._rects()
+        H = self.height()
+        f.glEnable(GL_SCISSOR_TEST)
+        for i, (rx, ry, rw, rh) in enumerate(rects):
+            vp = (int(rx * dpr), int((H - ry - rh) * dpr), int(rw * dpr), int(rh * dpr))
+            f.glViewport(*vp)
+            f.glScissor(*vp)
+            f.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+            self._draw_view(f, i, stats=(i == 0))
+        f.glDisable(GL_SCISSOR_TEST)
+        f.glViewport(0, 0, int(self.width() * dpr), int(H * dpr))
+        if self.mode == "fly":
+            # hand the context to QPainter clean: no depth test, no buffers or attribute arrays of ours
+            f.glDisable(GL_DEPTH_TEST)
+            f.glDepthMask(True)
+            for loc in range(5):
+                self.prog.disableAttributeArray(loc)
+            QOpenGLBuffer.release(QOpenGLBuffer.Type.VertexBuffer)
+            QOpenGLBuffer.release(QOpenGLBuffer.Type.IndexBuffer)
+            self._paint_overlay(rects)
+
+    def _draw_view(self, f, vi, stats=False):
+        cam = self.cams[vi]
         f.glEnable(GL_DEPTH_TEST)
+        f.glDepthMask(True)
+        f.glDisable(GL_BLEND)
         f.glDisable(GL_CULL_FACE)
         f.glPolygonMode(GL_FRONT_AND_BACK, GL_LINE if self.wire else GL_FILL)
         p = self.prog
         p.bind()
-        p.setUniformValue("u_mvp", self._matrices())
+        if not self._loc:
+            self._loc = {n: p.uniformLocation(n) for n in UNIFORMS}
+        self._uval = {}
+        mvp = self._matrices(vi)
+        p.setUniformValue(self._loc["u_mvp"], mvp)
         for i, n in enumerate(SAMPLERS):
-            p.setUniformValue(n, i)
+            p.setUniformValue(self._loc[n], i)
         grey = (0.62, 0.66, 0.72) if not self.wire else (0.35, 0.6, 0.9)
-        p.setUniformValue("u_color", QVector3D(*grey))
-        p.setUniformValue("u_bright", float(self.bright))
+        p.setUniformValue(self._loc["u_color"], QVector3D(*grey))
+        p.setUniformValue(self._loc["u_bright"], float(self.bright))
+        self._bind_attribs(self._vbo)
+        self._ibo.bind()
+        vis, near = self._visible(mvp, cam)
+        draws = 0
         blending = False
         plain = not self.textured or self.wire
+        bound = [None] * 7
         for b in self._gpu:
             if b["grass"] and (not self.grass or (b["tex"][0] in self._tex and self._tex[b["tex"][0]] is None)):
                 continue   # grass whose texture is missing would be white blobs
+            if vis is not None:
+                sel = (near if b["grass"] else vis)[b["cells"]]
+                if not sel.any():
+                    continue
+                starts, counts = b["starts"][sel], b["counts"][sel]
+            else:
+                starts, counts = None, None
             tx = [None if plain else self._tex.get(n) for n in b["tex"]]
             tex = tx[0]
             if b["kind"] == 2 and not blending:
@@ -520,43 +921,880 @@ class GLView(QOpenGLWidget):
                 dmode = 1 if tx[2] else 0
             if dmode == 1 and not tx[2]:
                 dmode = 0
-            p.setUniformValue("u_has_tex", 1.0 if tex else 0.0)
-            p.setUniformValue("u_aref", 0.5 if (b["kind"] == 1 and tex) else 0.0)
-            p.setUniformValue("u_alpha", 1.0 if (b["kind"] == 2 and tex) else (0.35 if b["kind"] == 2 else 0.0))
-            p.setUniformValue("u_lit", 1.0 if (b["lit"] and self.lighting and not self.wire) else 0.0)
-            p.setUniformValue("u_dmode", float(dmode))
-            p.setUniformValue("u_dscale", b["dscale"])
+            self._u("u_has_tex", 1.0 if tex else 0.0)
+            self._u("u_aref", 0.5 if (b["kind"] == 1 and tex) else 0.0)
+            self._u("u_alpha", 1.0 if (b["kind"] == 2 and tex) else (0.35 if b["kind"] == 2 else 0.0))
+            self._u("u_lit", 1.0 if (b["lit"] and self.lighting and not self.wire) else 0.0)
+            self._u("u_dmode", float(dmode))
+            self._u("u_dscale", b["dscale"])
             lm = self._tex.get(b["tex"][1]) if not self.wire else None   # lightmaps stay on with textures off
-            p.setUniformValue("u_has_lm", 1.0 if lm else 0.0)
-            p.setUniformValue("u_lm_sun", b["lm_sun"])
-            if lm:
-                lm.bind(1)
-            for unit in (2, 3, 4, 5, 6):
-                if tx[unit] and dmode:
-                    tx[unit].bind(unit)
-            if tex:
-                tex.bind(0)
-            b["vbo"].bind()
-            for loc, typ, off, n in ((0, GL_FLOAT, 0, 3), (1, GL_UNSIGNED_BYTE, 12, 4), (2, GL_FLOAT, 16, 2), (3, GL_FLOAT, 24, 2), (4, GL_UNSIGNED_BYTE, 32, 4)):
-                p.enableAttributeArray(loc)
-                p.setAttributeBuffer(loc, typ, off, n, 36)
-            b["ibo"].bind()
-            f.glDrawElements(GL_TRIANGLES, b["count"], GL_UNSIGNED_INT, None)
+            self._u("u_has_lm", 1.0 if lm else 0.0)
+            self._u("u_lm_sun", b["lm_sun"])
+            for unit, t in ((0, tex), (1, lm)) + tuple((u, tx[u] if dmode else None) for u in (2, 3, 4, 5, 6)):
+                if t is not None and bound[unit] is not t:
+                    t.bind(unit)
+                    bound[unit] = t
+            if starts is None:
+                self._de(GL_TRIANGLES, b["count"], GL_UNSIGNED_INT, b["first"] * 4)
+                draws += 1
+            elif len(starts) == 1 or self._mde is None:
+                for st, cn in zip(starts.tolist(), counts.tolist()):
+                    self._de(GL_TRIANGLES, cn, GL_UNSIGNED_INT, st * 4)
+                    draws += 1
+            else:
+                cnt = np.ascontiguousarray(counts, np.int32)
+                offs = np.ascontiguousarray(starts * 4, np.uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else np.uint32)
+                self._mde(GL_TRIANGLES, cnt.ctypes.data, GL_UNSIGNED_INT, offs.ctypes.data, len(cnt))
+                draws += 1
         if blending:
             f.glDepthMask(True)
             f.glDisable(GL_BLEND)
         f.glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
+        self._draw_highlight(f, p)
+        self._draw_overlays(f, p, mvp, cam)
         p.release()
+        self._draw_particles(f, mvp, cam)
+        p.bind()
+        if stats:
+            self.stats = {"draws": draws, "cells": int(vis.sum()) if vis is not None else 1}
+
+    # ------------------------------------------------------------------ particles of the level
+    PS_DIST, PS_MAX = 150.0, 48
+
+    def set_particles(self, lib):
+        """lib: parsed particles.xr (core.particles) or None. Instances with "ps_ref" (a library name) play their
+        effect or group where they stand; the nearest ones around the camera run (PS_MAX within PS_DIST)."""
+        self.ps_lib = lib
+        self.ps_live = {}
+        if lib is not None and any(I.get("ps_ref") for I in self.instances()):
+            self.ps_time = time.monotonic()
+            self._ps_timer.start()
+        else:
+            self._ps_timer.stop()
+
+    def _set_particles_on(self, v):
+        self.ps_on = v
+        if not v:
+            self.ps_live = {}
+        self.update()
+
+    def _cam_world(self, cam):
+        """Camera position and axes in X-Ray world space (Z not flipped)."""
+        d = self._dir(cam)
+        up = self._cam_up(cam)
+        r = QVector3D.crossProduct(d, up).normalized()
+        u = QVector3D.crossProduct(r, d).normalized()
+        w = lambda v: np.array([v.x(), v.y(), -v.z()])  # noqa: E731
+        return w(cam.eye), w(r), w(u), w(d)
+
+    def _ps_tick(self):
+        if not self.ps_on or self.ps_lib is None or not self.isVisible() or self.mode != "fly":
+            return
+        from ..core import particles_sim as S
+        now = time.monotonic()
+        dt, self.ps_time = min(now - self.ps_time, 0.1), now
+        eye = self._cam_world(self.cams[self.act])[0]
+        cand = [(k, I) for k, I in enumerate(self.instances()) if I.get("ps_ref") and not I.get("hidden")]
+        if not cand:
+            return
+        pos = np.array([I["matrix"][3, :3] for _, I in cand])
+        d = np.linalg.norm(pos - eye, axis=1)
+        order = np.argsort(d)[:self.PS_MAX]
+        want = {cand[i][0] for i in order if d[i] < self.PS_DIST}
+        for k in list(self.ps_live):
+            if k not in want:
+                del self.ps_live[k]
+        for k in want:
+            if k not in self.ps_live:
+                ref = self.instances()[k]["ps_ref"]
+                lib = self.ps_lib
+                if ref in lib["groups"]:
+                    self.ps_live[k] = S.Group(lib["groups"][ref], lib, seed=k)
+                elif ref in lib["effects"]:
+                    self.ps_live[k] = S.Effect(lib["effects"][ref], seed=k)
+                else:
+                    self.ps_live[k] = None
+                    continue
+                for _ in range(30):                         # already burning when it comes into view
+                    self.ps_live[k].advance(S.STEP)
+            sim = self.ps_live[k]
+            if sim is None:
+                continue
+            sim.advance(dt)
+            if not sim.alive():                              # static particles loop
+                sim.reset() if isinstance(sim, S.Group) else self.ps_live.__setitem__(k, S.Effect(sim.pe, seed=k))
+        if self.ps_live:
+            self.update()
+
+    def _ps_texture(self, name):
+        name = re.sub(r"\.(bmp|tga|dds)$", "", name or "", flags=re.I)   # some effects name the source image
+        if name in self.ps_tex:
+            return self.ps_tex[name]
+        t = None
+        data = self.resolver(name) if (self.resolver and name) else None
+        if data:
+            try:
+                from .previews import ImageView
+                img, _ = ImageView.decode(data, name + (".dds" if data[:4] == b"DDS " else ".tga"))
+                t = QOpenGLTexture(img.convertToFormat(QImage.Format.Format_RGBA8888), QOpenGLTexture.MipMapGeneration.GenerateMipMaps)
+                t.setMinMagFilters(QOpenGLTexture.Filter.LinearMipMapLinear, QOpenGLTexture.Filter.Linear)
+                t.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
+            except Exception:  # noqa: BLE001
+                t = None
+        self.ps_tex[name] = t
+        return t
+
+    def _draw_particles(self, f, mvp, cam):
+        if not self.ps_on or not self.ps_live or self.wire:
+            return
+        from ..core import particles_sim as S
+        from .particles_view import FS as PFS, VS as PVS, blend_of
+        if self.ps_prog is None:
+            pr = QOpenGLShaderProgram(self)
+            pr.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Vertex, PVS)
+            pr.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Fragment, PFS)
+            for i, n in enumerate(("a_pos", "a_uv", "a_col")):
+                pr.bindAttributeLocation(n, i)
+            if not pr.link():
+                self.ps_on = False
+                return
+            self.ps_prog = pr
+            self.ps_vbo = QOpenGLBuffer(QOpenGLBuffer.Type.VertexBuffer)
+            self.ps_vbo.create()
+            self.ps_vbo.setUsagePattern(QOpenGLBuffer.UsagePattern.DynamicDraw)
+            r = np.linspace(-1, 1, 64)
+            a = np.exp(-(r[None, :] ** 2 + r[:, None] ** 2) * 3.0)
+            px = np.dstack([np.full((64, 64, 3), 255, np.uint8), (a * 255).astype(np.uint8)]).copy()
+            self._ps_spot = QOpenGLTexture(QImage(px.data, 64, 64, 256, QImage.Format.Format_RGBA8888).copy())
+        eye, right, up, fwd = self._cam_world(cam)
+        pr = self.ps_prog
+        pr.bind()
+        pr.setUniformValue("u_mvp", mvp)
+        pr.setUniformValue("u_tex", 0)
+        f.glEnable(GL_DEPTH_TEST)
+        f.glEnable(GL_BLEND)
+        f.glDepthMask(False)
+        insts = self.instances()
+        for k, sim in self.ps_live.items():
+            if sim is None or k >= len(insts):
+                continue
+            M = insts[k]["matrix"]
+            R = M[:3, :3]
+            n2 = np.linalg.norm(R, axis=1)
+            Rn = R / np.maximum(n2, 1e-9)[:, None]
+            loc = [v @ Rn.T for v in (right, up, fwd)]          # camera axes in the object's space
+            effects = sim.effects() if isinstance(sim, S.Group) else [(sim, sim.pe)]
+            for fx, pe in effects:
+                q = fx.sprites(*loc)
+                if q is None:
+                    continue
+                pos, uv, col = q
+                n = len(pos) // 4
+                pos = pos @ R.astype(np.float32) + M[3, :3].astype(np.float32)
+                bl = blend_of(pe["shader"])
+                if bl is None:
+                    continue                                   # distortion: nothing to see without the scene's copy
+                src, dst, premul = bl
+                t = self._ps_texture(pe["texture"]) if pe["flags"] & S.D_SPRITE else None
+                if t is None:
+                    t = self._ps_spot
+                    uv = np.tile(np.float32([[0, 1], [0, 0], [1, 1], [1, 0]]), (n, 1))
+                quad = np.concatenate([pos, uv, col], 1).reshape(n, 4, 9)
+                if dst == GL_ONE_MINUS_SRC_ALPHA:
+                    depth = (pos.reshape(n, 4, 3).mean(1) - eye) @ fwd
+                    quad = quad[np.argsort(-depth)]
+                tri = np.ascontiguousarray(quad[:, [0, 1, 2, 2, 1, 3]].reshape(-1, 9), np.float32)
+                t.bind(0)
+                pr.setUniformValue("u_use_tex", 1.0)
+                pr.setUniformValue("u_premul", 1.0 if premul else 0.0)
+                f.glBlendFunc(src, dst)
+                self.ps_vbo.bind()
+                self.ps_vbo.allocate(tri.tobytes(), tri.nbytes)
+                for loc_, off, cnt in ((0, 0, 3), (1, 12, 2), (2, 20, 4)):
+                    pr.enableAttributeArray(loc_)
+                    pr.setAttributeBuffer(loc_, GL_FLOAT, off, cnt, 36)
+                f.glDrawArrays(GL_TRIANGLES, 0, len(tri))
+        for loc_ in range(3):
+            pr.disableAttributeArray(loc_)
+        QOpenGLBuffer.release(QOpenGLBuffer.Type.VertexBuffer)
+        f.glDepthMask(True)
+        f.glDisable(GL_BLEND)
+        f.glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+        pr.release()
+        self._bind_attribs(self._vbo)
+        self._ibo.bind()
+
+    def _bind_attribs(self, vbo):
+        p = self.prog
+        vbo.bind()
+        for loc, typ, off, n in ((0, GL_FLOAT, 0, 3), (1, GL_UNSIGNED_BYTE, 12, 4), (2, GL_FLOAT, 16, 2), (3, GL_FLOAT, 24, 2), (4, GL_UNSIGNED_BYTE, 32, 4)):
+            p.enableAttributeArray(loc)
+            p.setAttributeBuffer(loc, typ, off, n, 36)
+
+    # ------------------------------------------------------------------ instances: select, move, turn, scale
+    def instances(self):
+        return self._scene["instances"] if self._scene is not None else []
+
+    def instance(self, k=None):
+        k = self.sel if k is None else k
+        inst = self.instances()
+        return inst[k] if k is not None and 0 <= k < len(inst) else None
+
+    def select(self, k):
+        if k is not None and self.instance(k) is None:
+            k = None
+        if k == self.sel:
+            return
+        self.sel = k
+        self._hl_dirty = True
+        self._fill_inspector()
+        self.selectionChanged.emit(self.instance())
+        self.update()
+
+    def _tris_of(self, k):
+        t = self._tris.get(k)
+        if t is None:
+            t = self._tris[k] = np.nonzero(self._scene["tri_inst"] == k)[0]
+        return t
+
+    def set_matrix(self, k, M, record=True):
+        """Place instance k with the matrix M (4x4, row vectors); the card gets the new vertices on the next frame."""
+        I = self.instance(k)
+        if I is None:
+            return
+        I["matrix"] = np.array(M, np.float64)
+        sc_ = self._scene
+        V = sc_["v"]
+        R, t = I["matrix"][:3, :3].astype(np.float32), I["matrix"][3, :3].astype(np.float32)
+        lo, hi = np.full(3, np.inf, np.float32), np.full(3, -np.inf, np.float32)
+        for part in I["parts"]:
+            a, n = part["v0"], part["count"]
+            pos = part["pos0"] @ R + t
+            nor = part["nor0"] @ R
+            nor /= np.maximum(np.linalg.norm(nor, axis=1, keepdims=True), 1e-9)
+            V["p"][a:a + n] = pos
+            V["n"][a:a + n, :3] = np.clip(nor * 127.5 + 127.5, 0, 255)
+            lo, hi = np.minimum(lo, pos.min(0)), np.maximum(hi, pos.max(0))
+        I["bbox"] = (lo, hi)
+        if I.get("hidden"):
+            self._collapse(I)
+        # the cells holding its triangles must keep covering it, or it would be culled where it stands now
+        tris = self._tris_of(k)
+        if len(tris) and "tri_cell" in sc_:
+            for c in np.unique(sc_["tri_cell"][tris]):
+                sc_["boxes"][c, :3] = np.minimum(sc_["boxes"][c, :3], lo)
+                sc_["boxes"][c, 3:] = np.maximum(sc_["boxes"][c, 3:], hi)
+                sc_["empty"][c] = False
+        self._upd.add(k)
+        if record:
+            self.edited.add(k)
+            self.sceneEdited.emit()
+        if k == self.sel and not self._filling:
+            self._fill_inspector()
+        self.update()
+
+    # ---- hiding and focusing (the scene list in the sidebar)
+    def _collapse(self, I):
+        """Hidden: every triangle of the instance shrunk to a point (not drawn, not picked)."""
+        V = self._scene["v"]
+        for part in I["parts"]:
+            a, n = part["v0"], part["count"]
+            V["p"][a:a + n] = V["p"][a]
+
+    def set_hidden(self, ks, hidden):
+        if self._scene is None:
+            return
+        for k in ks:
+            I = self.instance(k)
+            if I is None or bool(I.get("hidden")) == bool(hidden):
+                continue
+            I["hidden"] = bool(hidden)
+            if hidden:
+                self._collapse(I)
+                self._upd.add(k)
+                if k == self.sel:
+                    self.select(None)
+            else:
+                self.set_matrix(k, I["matrix"], record=False)
+        self.update()
+
+    def focus(self, k):
+        """The camera to look at instance k from where it looks now, at a distance that frames it."""
+        I = self.instance(k)
+        if I is None or self.mode != "fly":
+            return
+        lo, hi = I.get("bbox", (I["matrix"][3, :3], I["matrix"][3, :3]))
+        c = (np.asarray(lo, np.float64) + np.asarray(hi, np.float64)) / 2
+        r = max(float(np.linalg.norm(np.asarray(hi) - np.asarray(lo))) / 2, 0.5)
+        target = QVector3D(float(c[0]), float(c[1]), float(-c[2]))
+        self.eye = target - self._dir() * max(3.0, r * 2.8)
+        self.update()
+
+    def dock_inspector(self, layout):
+        """The transform panel moves out of the 3D view into a sidebar layout (plain theme colours there)."""
+        self.inspector.setStyleSheet("QDoubleSpinBox { min-width: 60px; } QPushButton { padding: 2px 8px; }")
+        self.ins_sub.setStyleSheet("")
+        self.ins_help.setStyleSheet("")
+        self.inspector.setMinimumWidth(0)
+        self.inspector.setMaximumWidth(16777215)
+        self._docked = True
+        layout.addWidget(self.inspector)
+
+    def reset_selected(self):
+        I = self.instance()
+        if I is not None:
+            self.undo.append((self.sel, I["matrix"].copy()))
+            self.set_matrix(self.sel, I["matrix0"])
+            if np.allclose(I["matrix"], I["matrix0"]):
+                self.edited.discard(self.sel)
+
+    def undo_last(self):
+        if self.undo:
+            k, M = self.undo.pop()
+            self.set_matrix(k, M)
+            self.select(k)
+
+    def _flush_edits(self):
+        """GL thread: vertex ranges of moved instances to the card; the highlight of the selection."""
+        if self._upd and self._vbo is not None:
+            V = self._scene["v"]
+            self._vbo.bind()
+            for k in self._upd:
+                for part in self.instance(k)["parts"] if self.instance(k) else []:
+                    a, n = part["v0"], part["count"]
+                    self._vbo.write(a * 36, V[a:a + n].tobytes(), n * 36)
+            self._upd.clear()
+        if self._hl_dirty:
+            self._hl_dirty = False
+            if self._hl is not None:
+                self._hl[0].destroy()
+                self._hl = None
+            if self.sel is not None and self._scene is not None:
+                tris = self._tris_of(self.sel)
+                if len(tris):
+                    idx = self._scene["i"].reshape(-1, 3)[tris].reshape(-1).astype(np.uint32)
+                    b = QOpenGLBuffer(QOpenGLBuffer.Type.IndexBuffer)
+                    b.create()
+                    b.bind()
+                    b.allocate(idx.tobytes(), idx.nbytes)
+                    self._hl = (b, len(idx))
+
+    def _draw_highlight(self, f, p):
+        if self._hl is None:
+            return
+        self._hl[0].bind()
+        f.glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)
+        f.glDepthFunc(GL_ALWAYS)
+        p.setUniformValue(self._loc["u_has_tex"], 0.0)
+        p.setUniformValue(self._loc["u_lit"], 0.0)
+        p.setUniformValue(self._loc["u_dmode"], 0.0)
+        p.setUniformValue(self._loc["u_aref"], 0.0)
+        p.setUniformValue(self._loc["u_alpha"], 0.0)
+        p.setUniformValue(self._loc["u_has_lm"], 0.0)
+        p.setUniformValue(self._loc["u_color"], QVector3D(*HL_COLOR))
+        self._de(GL_TRIANGLES, self._hl[1], GL_UNSIGNED_INT, 0)
+        f.glDepthFunc(GL_LEQUAL)
+        f.glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
+
+    # ---- layers over the level: the AI grid (points) and the collision mesh (wireframe)
+    def _toggle_overlay(self, key, on):
+        self.show_overlay[key] = bool(on)
+        if on and key not in self.overlays:
+            self.overlayRequested.emit(key, True)
+        self.update()
+
+    def set_overlay(self, key, data):
+        """GUI thread. cform: (verts (N, 3), triangles (M, 3)); ai: (positions (N, 3), colours (N, 3) 0..1).
+        None drops the layer."""
+        old = self.overlays.pop(key, None)
+        if old is not None:
+            self._pending_drop = getattr(self, "_pending_drop", []) + [old]
+        if data is None:
+            self.update()
+            return
+        if key == "cform":
+            v, t = data
+            n = len(v)
+            mesh = {"pos": np.asarray(v, np.float32), "nor": np.tile(np.float32([0, 1, 0]), (n, 1)),
+                    "uv": np.zeros((n, 2), np.float32), "idx": np.asarray(t, np.int64).reshape(-1, 3),
+                    "texture": "", "shader": "overlay_cform"}
+            prep = sc.build([mesh])
+            self.overlays[key] = {"kind": "tris", "prep": prep, "vbo": None, "ibo": None}
+        else:
+            pos, col = data
+            pos = np.asarray(pos, np.float32)
+            cell = 32.0
+            lo = pos.min(0)
+            cx = ((pos[:, 0] - lo[0]) // cell).astype(np.int64)
+            cz = ((pos[:, 2] - lo[2]) // cell).astype(np.int64)
+            nx = int(cx.max()) + 1
+            key_ = cz * nx + cx
+            order = np.argsort(key_, kind="stable")
+            key_ = key_[order]
+            V = np.zeros(len(pos), VERTEX)
+            V["p"] = pos[order] + np.float32([0, 0.08, 0])
+            V["n"][:, 1] = 255
+            V["n"][:, 0] = V["n"][:, 2] = 128
+            V["l"][:, :3] = np.clip(np.asarray(col, np.float32)[order] * 127.5, 0, 255)
+            u, st, cnt = np.unique(key_, return_index=True, return_counts=True)
+            P = V["p"]
+            boxes = np.hstack([np.minimum.reduceat(P, st, 0), np.maximum.reduceat(P, st, 0)])
+            self.overlays[key] = {"kind": "points", "v": V, "starts": st, "counts": cnt, "boxes": boxes, "vbo": None}
+        self.update()
+
+    def _drop_overlay(self, key):
+        o = self.overlays.pop(key, None)
+        if o is not None:
+            self._pending_drop = getattr(self, "_pending_drop", []) + [o]
+
+    def _upload_overlays(self):
+        for o in getattr(self, "_pending_drop", []):
+            for k in ("vbo", "ibo"):
+                if o.get(k) is not None:
+                    o[k].destroy()
+        self._pending_drop = []
+        for o in self.overlays.values():
+            if o["vbo"] is not None:
+                continue
+            arrs = [("vbo", o["prep"]["v"] if o["kind"] == "tris" else o["v"], QOpenGLBuffer.Type.VertexBuffer)]
+            if o["kind"] == "tris":
+                arrs.append(("ibo", o["prep"]["i"], QOpenGLBuffer.Type.IndexBuffer))
+            for name, arr, typ in arrs:
+                b = QOpenGLBuffer(typ)
+                b.create()
+                b.bind()
+                b.allocate(arr.tobytes(), arr.nbytes)
+                o[name] = b
+            if o["kind"] == "tris":
+                o["prep"]["v"] = o["prep"]["v"][:0]      # on the card now
+            else:
+                o["v"] = o["v"][:0]
+
+    def _draw_overlays(self, f, p, mvp, cam):
+        drawn = False
+        for key in ("cform", "ai"):
+            o = self.overlays.get(key)
+            if not self.show_overlay.get(key) or o is None or o["vbo"] is None:
+                continue
+            drawn = True
+            for name, val in (("u_has_tex", 0.0), ("u_dmode", 0.0), ("u_aref", 0.0), ("u_alpha", 0.0), ("u_has_lm", 0.0),
+                              ("u_bright", 1.0)):
+                p.setUniformValue(self._loc[name], val)
+            self._bind_attribs(o["vbo"])
+            m = np.array(mvp.data(), np.float64).reshape(4, 4).T
+            planes = sc.frustum_planes(m)
+            if o["kind"] == "tris":
+                p.setUniformValue(self._loc["u_lit"], 0.0)
+                p.setUniformValue(self._loc["u_color"], QVector3D(0.25, 1.0, 0.45))
+                o["ibo"].bind()
+                prep = o["prep"]
+                vis = sc.visible_cells(planes, prep["boxes"]) & ~prep["empty"] if len(prep["boxes"]) > 1 else None
+                f.glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)
+                f.glEnable(GL_POLYGON_OFFSET_LINE)
+                f.glPolygonOffset(-1.0, -2.0)
+                for b in prep["batches"]:
+                    if vis is None:
+                        self._de(GL_TRIANGLES, b["count"], GL_UNSIGNED_INT, b["first"] * 4)
+                        continue
+                    sel = vis[b["cells"]]
+                    for st, cn in zip(b["starts"][sel].tolist(), b["counts"][sel].tolist()):
+                        self._de(GL_TRIANGLES, cn, GL_UNSIGNED_INT, st * 4)
+                f.glDisable(GL_POLYGON_OFFSET_LINE)
+                f.glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
+            else:
+                p.setUniformValue(self._loc["u_lit"], 1.0)
+                p.setUniformValue(self._loc["u_color"], QVector3D(1.0, 1.0, 1.0))
+                vis = sc.visible_cells(planes, o["boxes"])
+                if not cam.ortho:
+                    eye = np.array([cam.eye.x(), cam.eye.y(), -cam.eye.z()])
+                    vis &= sc.near_cells(eye, o["boxes"], AI_DIST)
+                f.glPointSize(3.0 if not cam.ortho else 2.0)
+                for st, cn in zip(o["starts"][vis].tolist(), o["counts"][vis].tolist()):
+                    f.glDrawArrays(GL_POINTS, st, cn)
+        if drawn:
+            self._uval = {}
+            self._bind_attribs(self._vbo)
+            self._ibo.bind()
+
+    # ---- what is drawn over the views with QPainter: frames, names, navigation cubes, the gizmo
+    def _paint_overlay(self, rects):
+        qp = QPainter(self)
+        qp.setRenderHint(QPainter.RenderHint.Antialiasing)
+        f = QFont(self.font())
+        f.setPointSizeF(max(7.5, f.pointSizeF() * 0.85))
+        qp.setFont(f)
+        self._cube_hits, self._label_hits, self._gizmo_hits = {}, {}, {}
+        multi = len(rects) > 1
+        for i, (rx, ry, rw, rh) in enumerate(rects):
+            cam = self.cams[i]
+            if multi:
+                qp.setPen(QPen(QColor(255, 170, 40) if i == self.act else QColor(20, 24, 28), 2 if i == self.act else 1))
+                qp.setBrush(Qt.BrushStyle.NoBrush)
+                qp.drawRect(QRectF(rx + 0.5, ry + 0.5, rw - 1, rh - 1))
+            # the view's name: click switches perspective / orthographic
+            name = (tr(cam.face) + " · " if cam.face else "") + (tr("view.ortho") if cam.ortho else tr("view.persp"))
+            top = ry + (36 if i in (0, 1) or not multi else 6)
+            tr_ = QRectF(rx + 8, top, qp.fontMetrics().horizontalAdvance(name) + 12, qp.fontMetrics().height() + 4)
+            qp.setPen(Qt.PenStyle.NoPen)
+            qp.setBrush(QColor(20, 24, 28, 150))
+            qp.drawRoundedRect(tr_, 3, 3)
+            qp.setPen(QColor(232, 236, 240))
+            qp.drawText(tr_, Qt.AlignmentFlag.AlignCenter, name)
+            self._label_hits[i] = tr_
+            self._paint_cube(qp, i, rx + rw - CUBE_PX - 14, top + CUBE_PX + 6)
+            self._paint_gizmo(qp, i)
+        qp.end()
+
+    def _cam_rot(self, cam):
+        """Rows: the camera's right, up and backward axes in X-Ray coordinates."""
+        d = self._dir(cam)
+        u = self._cam_up(cam)
+        fwd = np.array([d.x(), d.y(), d.z()])              # GL space first (lookAt's own axes)
+        right = np.cross(fwd, [u.x(), u.y(), u.z()])
+        right /= np.linalg.norm(right) or 1
+        up = np.cross(right, fwd)
+        flip = np.array([1.0, 1.0, -1.0])                  # then to X-Ray: Z flipped
+        return right * flip, up * flip, fwd * flip
+
+    def _paint_cube(self, qp, i, cx, cy):
+        right, up, fwd = self._cam_rot(self.cams[i])
+        faces = []
+        for n, (label, _y, _p) in CUBE_FACES.items():
+            n = np.array(n, np.float64)
+            if np.dot(n, fwd) >= -1e-3:
+                continue                            # facing away
+            a = np.array([1, 0, 0]) if abs(n[0]) < 0.5 else np.array([0, 1, 0])
+            u = np.cross(n, a)
+            v = np.cross(n, u)
+            corners = [n + u * su + v * sv for su, sv in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+            poly = QPolygonF([QPointF(cx + float(np.dot(c, right)) * CUBE_PX * 0.62, cy - float(np.dot(c, up)) * CUBE_PX * 0.62)
+                              for c in corners])
+            faces.append((float(np.dot(n, fwd)), poly, label, n))
+        faces.sort(key=lambda x: -x[0])              # far first
+        # the whole cube's edges, faint, so a face-on view still reads as a cube
+        qp.setPen(QPen(QColor(230, 235, 240, 90), 1))
+        qp.setBrush(Qt.BrushStyle.NoBrush)
+        corner = lambda c: QPointF(cx + float(np.dot(c, right)) * CUBE_PX * 0.62, cy - float(np.dot(c, up)) * CUBE_PX * 0.62)  # noqa: E731
+        for a_ in (-1, 1):
+            for b_ in (-1, 1):
+                for axis in range(3):
+                    p0, p1 = np.zeros(3), np.zeros(3)
+                    o = [k for k in range(3) if k != axis]
+                    p0[o[0]] = p1[o[0]] = a_
+                    p0[o[1]] = p1[o[1]] = b_
+                    p0[axis], p1[axis] = -1, 1
+                    qp.drawLine(corner(p0), corner(p1))
+        hits = []
+        for depth, poly, label, n in faces:
+            shade = int(90 + 120 * min(1.0, -depth))
+            qp.setPen(QPen(QColor(30, 34, 40), 1))
+            qp.setBrush(QColor(shade, shade + 8, shade + 18, 230))
+            qp.drawPolygon(poly)
+            if -depth > 0.35:
+                qp.setPen(QColor(20, 24, 28))
+                qp.drawText(poly.boundingRect(), Qt.AlignmentFlag.AlignCenter, tr(label))
+            hits.append((poly, label))
+        self._cube_hits[i] = hits[::-1]              # nearest first for clicks
+
+    def _paint_gizmo(self, qp, i):
+        I = self.instance()
+        if I is None or I.get("hidden"):
+            return
+        piv = np.asarray(I["matrix"][3, :3], np.float64)
+        c = self.project(piv, i)
+        if c is None:
+            return
+        rx, ry, rw, rh = self._rects()[i]
+        cam = self.cams[i]
+        if cam.ortho:
+            wpp = 2 * cam.osize / max(rh, 1)
+        else:
+            e = np.array([cam.eye.x(), cam.eye.y(), -cam.eye.z()])
+            _r, _u, fwd = self._cam_rot(cam)
+            depth = max(float(np.dot(piv - e, fwd)), 0.1)
+            wpp = 2 * depth * math.tan(math.radians(30)) / max(rh, 1)
+        size = GIZMO_PX * wpp
+        hits = []
+        mode = self.gizmo_mode
+        if mode == "scale" and I.get("kind") == "spawn":
+            mode = "move"
+        AX = {"x": np.array([1.0, 0, 0]), "y": np.array([0, 1.0, 0]), "z": np.array([0, 0, 1.0])}
+        hot = (self._op or {}).get("axis") if self._op and self._op.get("drag") else None
+        if mode == "rotate":
+            for ax, a in AX.items():
+                u = np.cross(a, [0, 1, 0] if ax != "y" else [1, 0, 0])
+                u /= np.linalg.norm(u)
+                v = np.cross(a, u)
+                pts = [self.project(piv + (u * math.cos(t) + v * math.sin(t)) * size * 0.9, i) for t in np.linspace(0, 2 * math.pi, 49)]
+                if any(p is None for p in pts):
+                    continue
+                qp.setPen(QPen(AXIS_COLORS[ax].lighter(140) if hot == ax else AXIS_COLORS[ax], 3 if hot == ax else 2))
+                qp.setBrush(Qt.BrushStyle.NoBrush)
+                qp.drawPolyline(QPolygonF(pts))
+                hits.append(("ring", ax, pts))
+        else:
+            for ax, a in AX.items():
+                e = self.project(piv + a * size, i)
+                if e is None:
+                    continue
+                col = AXIS_COLORS[ax].lighter(140) if hot == ax else AXIS_COLORS[ax]
+                qp.setPen(QPen(col, 3 if hot == ax else 2))
+                qp.drawLine(c, e)
+                qp.setBrush(col)
+                if mode == "move":
+                    d = e - c
+                    ln = math.hypot(d.x(), d.y()) or 1
+                    dx, dy = d.x() / ln, d.y() / ln
+                    tip = QPolygonF([e + QPointF(dx * 10, dy * 10), e + QPointF(-dy * 5, dx * 5), e + QPointF(dy * 5, -dx * 5)])
+                    qp.drawPolygon(tip)
+                else:
+                    qp.drawRect(QRectF(e.x() - 5, e.y() - 5, 10, 10))
+                qp.setPen(col)
+                qp.drawText(e + QPointF(8, -6), ax.upper())
+                hits.append(("line", ax, [c, e]))
+            qp.setPen(QPen(QColor(240, 240, 240), 2))
+            qp.setBrush(QColor(240, 240, 240, 60))
+            if mode == "move":
+                qp.drawRect(QRectF(c.x() - 7, c.y() - 7, 14, 14))
+            else:
+                qp.drawEllipse(c, 8, 8)
+            hits.append(("center", None, [c]))
+        self._gizmo_hits[i] = hits
+
+    def _gizmo_at(self, i, pos):
+        """-> (axis or None, True) when pos is on the gizmo of view i, else None."""
+        best = None
+        for kind, ax, pts in self._gizmo_hits.get(i, []):
+            if kind == "center":
+                d = math.hypot(pos.x() - pts[0].x(), pos.y() - pts[0].y())
+                if d <= 10 and (best is None or d < best[0]):
+                    best = (d, None)
+                continue
+            for a, b in zip(pts[:-1], pts[1:]):
+                ab = b - a
+                L2 = ab.x() ** 2 + ab.y() ** 2
+                t = 0.0 if L2 < 1e-9 else max(0.0, min(1.0, ((pos.x() - a.x()) * ab.x() + (pos.y() - a.y()) * ab.y()) / L2))
+                q = a + ab * t
+                d = math.hypot(pos.x() - q.x(), pos.y() - q.y())
+                if d <= 8 and (best is None or d < best[0]):
+                    best = (d, ax)
+        return None if best is None else (best[1], True)
+
+    def set_source_choice(self, current, other_exists, switch):
+        """current: 'compiled' / 'sdk'; the button offers the other form when the game has it."""
+        m = QMenu(self)
+        for key in ("compiled", "sdk"):
+            a = m.addAction(tr("src." + key))
+            a.setCheckable(True)
+            a.setChecked(key == current)
+            a.setEnabled(key == current or other_exists)
+            if key != current:
+                a.triggered.connect(lambda _c=False: switch())
+        if current == "compiled":
+            m.addSeparator()
+            m.addAction(tr("dc.menu"), self.decompileRequested.emit)
+        self.source_btn.setMenu(m)
+        self.source_btn.setText(tr("src." + current) + " ▾")
+        self.source_btn.setVisible(self.mode == "fly")
+        self.rc_btn.setVisible(self.mode == "fly" and current == "compiled" and bool(self.instances()))
+
+    def set_recompute_state(self, pending):
+        """pending: key -> True (stale) / False (done); a done step gets a check mark, a stale one is enabled."""
+        for key, a in self.rc_actions.items():
+            st = pending.get(key)
+            a.setText(tr("rc." + key) + (" ✓" if st is False else ""))
+            a.setEnabled(key == "all" or st is not False)
+        stale = any(v for k, v in pending.items()) or not pending
+        self.rc_btn.setText(tr("rc.button") + ("" if stale else " ✓"))
+
+    def set_light(self, k, cs, cb):
+        """Vertex light of instance k from its light line (factor * c_scale + c_bias), as the level would draw it."""
+        I = self.instance(k)
+        if I is None or self._scene is None:
+            return
+        V = self._scene["v"]
+        cs, cb = np.asarray(cs, np.float32), np.asarray(cb, np.float32)
+        for part in I["parts"]:
+            if "factor" not in part:
+                continue
+            a, n = part["v0"], part["count"]
+            lv = np.clip(part["factor"][:, None] * cs + cb, 0, 1) * 255
+            V["l"][a:a + n, :3] = lv[:, :3]
+            V["l"][a:a + n, 3] = lv[:, 3]
+            V["n"][a:a + n, 3] = lv[:, 4]
+        self._upd.add(k)
+        self.update()
+
+    def ray(self, x, y, vi=None):
+        """Mouse position (widget) -> ray (origin, direction) in X-Ray coordinates, through the view under it."""
+        vi = self._view_at(x, y) if vi is None else vi
+        rx, ry, rw, rh = self._rects()[vi]
+        m = np.array(self._matrices(vi).data(), np.float64).reshape(4, 4).T
+        inv = np.linalg.inv(m)
+        nx, ny = 2.0 * (x - rx) / max(1, rw) - 1.0, 1.0 - 2.0 * (y - ry) / max(1, rh)
+        a = inv @ np.array([nx, ny, -1.0, 1.0])
+        b = inv @ np.array([nx, ny, 1.0, 1.0])
+        a, b = a[:3] / a[3], b[:3] / b[3]
+        return a, b - a
+
+    def pick_at(self, x, y):
+        """-> (instance or -1 for the level itself, hit point) or None for nothing."""
+        if self._scene is None or not len(self._scene["i"]) or not len(self._scene["v"]):
+            return None
+        o, d = self.ray(x, y)
+        r = sc.pick(self._scene, o, d, max_t=float(np.linalg.norm(d)))
+        if r is None:
+            return None
+        t, _tri, inst = r
+        dn = d / np.linalg.norm(d)
+        return inst, o + dn * t
+
+    # ---- G / R / T: Blender-style editing with the mouse
+    def _start_op(self, mode, axis=None, pos=None, drag=False):
+        """G / R / T from the keyboard (follows the mouse until a click), or a drag of a gizmo handle (until the
+        button is released)."""
+        I = self.instance()
+        if I is None or self.mode != "fly" or (mode == "scale" and I.get("kind") == "spawn"):   # spawn: no scale
+            return
+        self._keys.clear()
+        pos = QPointF(pos) if pos is not None else QPointF(self.mapFromGlobal(self.cursor().pos()))
+        vi = self._view_at(pos.x(), pos.y())
+        self._op = {"mode": mode, "axis": axis, "m0": I["matrix"].copy(), "x0": QPointF(pos), "hit0": None,
+                    "drag": drag, "view": vi}
+        if not drag:
+            self.setMouseTracking(True)
+        self._op_update(QPointF(pos))
+
+    def _plane_hit(self, x, y, point, normal, vi=None):
+        o, d = self.ray(x, y, vi)
+        den = float(np.dot(d, normal))
+        if abs(den) < 1e-9:
+            return None
+        t = float(np.dot(point - o, normal)) / den
+        return o + d * t
+
+    def _op_update(self, pos):
+        op = self._op
+        I = self.instance()
+        if op is None or I is None:
+            return
+        m0 = op["m0"]
+        pivot = m0[3, :3]
+        axis = op["axis"]
+        AX = {"x": np.array([1.0, 0, 0]), "y": np.array([0, 1.0, 0]), "z": np.array([0, 0, 1.0])}
+        vi = op.get("view")
+        if op["mode"] == "move":
+            o, d = self.ray(pos.x(), pos.y(), vi)
+            view = d / np.linalg.norm(d)
+            if axis:
+                a = AX[axis]
+                n = np.cross(a, np.cross(view, a))
+                if np.linalg.norm(n) < 1e-6:
+                    return
+                hit = self._plane_hit(pos.x(), pos.y(), pivot, n / np.linalg.norm(n), vi)
+            else:
+                hit = self._plane_hit(pos.x(), pos.y(), pivot, view, vi)
+            if hit is None:
+                return
+            if op["hit0"] is None or op.get("hit_axis", "") != axis:
+                op["hit0"], op["hit_axis"] = hit, axis      # (re)anchored: a new axis starts from the original place
+            delta = hit - op["hit0"]
+            if axis:
+                delta = AX[axis] * float(np.dot(delta, AX[axis]))
+            M = m0.copy()
+            M[3, :3] = pivot + delta
+        elif op["mode"] == "rotate":
+            ang = ((pos.x() - op["x0"].x()) - (pos.y() - op["x0"].y())) * 0.01
+            a = AX[axis or "y"]
+            c, s_ = math.cos(ang), math.sin(ang)
+            x, y, z = a
+            K = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
+            Rax = np.eye(3) * c + s_ * K + (1 - c) * np.outer(a, a)     # Rodrigues; row vectors rotate by its transpose
+            M = m0.copy()
+            M[:3, :3] = m0[:3, :3] @ Rax.T
+        else:
+            k = math.exp((pos.x() - op["x0"].x()) * 0.005)
+            S = np.ones(3)
+            if axis:
+                S[{"x": 0, "y": 1, "z": 2}[axis]] = k
+            else:
+                S[:] = k
+            M = m0.copy()
+            M[:3, :3] = S[:, None] * m0[:3, :3]
+        self.set_matrix(self.sel, M, record=False)
+
+    def _end_op(self, apply):
+        op, self._op = self._op, None
+        self.setMouseTracking(False)
+        if op is None:
+            return
+        self.update()
+        if apply:
+            self.undo.append((self.sel, op["m0"]))
+            self.edited.add(self.sel)
+            self.set_matrix(self.sel, self.instance()["matrix"])
+        else:
+            self.set_matrix(self.sel, op["m0"], record=False)
+
+    def contextMenuEvent(self, e):
+        if self._op is not None or self.mode != "fly" or self._scene is None:
+            return
+        menu = QMenu(self)
+        I = self.instance()
+        if I is not None:
+            menu.addAction(tr("sel.reset"), self.reset_selected)
+            menu.addAction(tr("sel.deselect"), lambda: self.select(None))
+            menu.addSeparator()
+        a = menu.addAction(tr("sel.export", n=len(self.edited)), self.exportRequested.emit)
+        a.setEnabled(bool(self.edited))
+        menu.exec(e.globalPos())
 
     # ------------------------------------------------------------------ input
     def mousePressEvent(self, e):
-        self._last = e.position()
+        if self._op is not None and not self._op.get("drag"):
+            self._end_op(e.button() == Qt.MouseButton.LeftButton)
+            return
+        pos = e.position()
         self.setFocus()
+        if self.mode == "fly":
+            vi = self._view_at(pos.x(), pos.y())
+            if vi != self.act:
+                self.act = vi
+                self.update()
+            if e.button() == Qt.MouseButton.LeftButton:
+                for poly, face in self._cube_hits.get(vi, []):
+                    if poly.containsPoint(pos, Qt.FillRule.OddEvenFill):
+                        self.view_face(vi, face)
+                        return
+                lab = self._label_hits.get(vi)
+                if lab is not None and lab.contains(pos):
+                    self.toggle_ortho(vi)
+                    return
+                g = self._gizmo_at(vi, pos)
+                if g is not None:
+                    mode = self.gizmo_mode
+                    if mode == "scale" and (self.instance() or {}).get("kind") == "spawn":
+                        mode = "move"
+                    self._start_op(mode, g[0], pos, drag=True)
+                    return
+        self._last = pos
+        self._press = pos
 
-    def mouseReleaseEvent(self, _):
+    def mouseReleaseEvent(self, e):
+        if self._op is not None and self._op.get("drag"):
+            self._end_op(True)
+            return
+        press, self._press = self._press, None
         self._last = None
+        if press is not None and e.button() == Qt.MouseButton.LeftButton and self.mode == "fly" and \
+                (e.position() - press).manhattanLength() < 4:
+            hit = self.pick_at(e.position().x(), e.position().y())     # a click, not a drag: select
+            self.select(hit[0] if hit and hit[0] >= 0 else None)
 
     def mouseMoveEvent(self, e):
+        if self._op is not None:
+            self._op_update(e.position())
+            return
         if self._last is None:
             return
         d = e.position() - self._last
@@ -570,8 +1808,22 @@ class GLView(QOpenGLWidget):
                 right = QVector3D(math.cos(self.yaw), 0, -math.sin(self.yaw))
                 self.center += right * (-d.x() * k) + QVector3D(0, 1, 0) * (d.y() * k)
         else:
-            self.yaw += d.x() * 0.005
-            self.pitch = max(-1.55, min(1.55, self.pitch - d.y() * 0.005))
+            cam = self.cams[self.act]
+            pan = cam.ortho and not (e.modifiers() & Qt.KeyboardModifier.AltModifier)
+            if e.buttons() & Qt.MouseButton.MiddleButton or (pan and e.buttons() & Qt.MouseButton.LeftButton):
+                # orthographic views pan with the left button (Alt + drag turns them back to perspective)
+                rx, ry, rw, rh = self._rects()[self.act]
+                k = (2 * cam.osize / max(rh, 1)) if cam.ortho else self.speed * 0.01
+                fwd = self._dir(cam)
+                right = QVector3D.crossProduct(fwd, self._cam_up(cam)).normalized()
+                up = QVector3D.crossProduct(right, fwd).normalized()
+                cam.eye += right * (-d.x() * k) + up * (d.y() * k)
+            elif e.buttons() & Qt.MouseButton.LeftButton:
+                if cam.ortho:
+                    self.toggle_ortho(self.act)
+                self.yaw += d.x() * 0.005
+                self.pitch = max(-1.55, min(1.55, self.pitch - d.y() * 0.005))
+                cam.face = None
         self.update()
 
     def wheelEvent(self, e):
@@ -579,7 +1831,12 @@ class GLView(QOpenGLWidget):
         if self.mode == "orbit":
             self.dist = max(self.radius * 0.05, min(self.radius * 40, self.dist * (0.9 if up else 1.1)))
         else:
-            self.eye += self._dir() * (self.speed * (0.6 if up else -0.6))
+            self.act = self._view_at(e.position().x(), e.position().y())
+            cam = self.cams[self.act]
+            if cam.ortho:
+                cam.osize = max(0.5, min(self.radius * 4, cam.osize * (0.87 if up else 1.15)))
+            else:
+                self.eye += self._dir() * (self.speed * (0.6 if up else -0.6))
         self.update()
 
     @staticmethod
@@ -598,6 +1855,28 @@ class GLView(QOpenGLWidget):
         return FLY_CYRILLIC.get(e.key(), e.key())   # no scan code (offscreen, remote desktop): the ЙЦУКЕН places
 
     def keyPressEvent(self, e):
+        K = Qt.Key
+        k = self.fly_key(e)
+        if self._op is not None:   # editing: axes, apply, cancel; flight is paused
+            if k in (K.Key_X, K.Key_Y, K.Key_Z):
+                ax = {K.Key_X: "x", K.Key_Y: "y", K.Key_Z: "z"}[k]
+                self._op["axis"] = None if self._op["axis"] == ax else ax
+                self._op_update(QPointF(self.mapFromGlobal(self.cursor().pos())))
+            elif k in (K.Key_Return, K.Key_Enter):
+                self._end_op(True)
+            elif k == K.Key_Escape:
+                self._end_op(False)
+            return
+        if self.sel is not None and not e.isAutoRepeat():
+            if k in (K.Key_G, K.Key_R, K.Key_T):
+                self._start_op({K.Key_G: "move", K.Key_R: "rotate", K.Key_T: "scale"}[k])
+                return
+            if k == K.Key_Escape:
+                self.select(None)
+                return
+        if k == K.Key_Z and e.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self.undo_last()
+            return
         if e.key() in (Qt.Key.Key_Plus, Qt.Key.Key_Equal, Qt.Key.Key_Minus):
             self.bright = max(0.3, min(4.0, self.bright * (0.87 if e.key() == Qt.Key.Key_Minus else 1.15)))
             self.update()
@@ -623,8 +1902,11 @@ class GLView(QOpenGLWidget):
             return
         now = time.time()
         dt, self._t = min(now - self._t, 0.1), now
+        cam = self.cams[self.act]
         fwd = self._dir()
-        right = QVector3D.crossProduct(fwd, QVector3D(0, 1, 0)).normalized()
+        right = QVector3D.crossProduct(fwd, self._cam_up(cam)).normalized()
+        if cam.ortho:            # flat views: W / S go up and down the screen
+            fwd = QVector3D.crossProduct(right, fwd).normalized()
         v = QVector3D()
         for keys, vec in (((K.Key_W, K.Key_Up), fwd), ((K.Key_S, K.Key_Down), -fwd), ((K.Key_D, K.Key_Right), right),
                           ((K.Key_A, K.Key_Left), -right), ((K.Key_E, K.Key_Space), QVector3D(0, 1, 0)), ((K.Key_Q, K.Key_C), QVector3D(0, -1, 0))):
@@ -632,5 +1914,6 @@ class GLView(QOpenGLWidget):
                 v += vec
         if v.lengthSquared() > 0:
             mul = 4.0 if K.Key_Shift in self._keys else 0.25 if K.Key_Control in self._keys else 1.0
-            self.eye += v.normalized() * (self.speed * mul * dt)
+            sp = self.speed if not cam.ortho else max(cam.osize, 1.0)
+            self.eye += v.normalized() * (sp * mul * dt)
             self.update()

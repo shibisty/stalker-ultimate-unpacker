@@ -127,7 +127,7 @@ def split_shader(s):
     return s[:i], t[0], t[1] if len(t) > 1 else ""
 
 
-def parse(level, geom):
+def parse(level, geom, keep_visuals=False):
     """-> {"version", "meshes": [{pos, nor, uv, idx, texture, shader}], "visuals", "shown", "skipped", "verts", "tris"}"""
     top = chunks(level)
     g = chunks(geom) if geom else top
@@ -142,7 +142,12 @@ def parse(level, geom):
     swis = _swis(g[SWIS]) if SWIS in g else []
     groups = {}
     shown = skipped = total = 0
-    for vdata in chunk_list(top[VISUALS]):
+    # props: every placed copy of a "multiple usage" object comes out of xrLC as one MT_TREE visual per material,
+    # all with the same matrix (xrMU_Reference::export_ogf) - those visuals together are one movable instance
+    inst_of = {}          # matrix bytes -> instance index
+    visuals_geo = []
+    instances = []
+    for vi, vdata in enumerate(chunk_list(top[VISUALS])):
         total += 1
         sub = chunks(vdata)
         h = sub.get(O_HEADER)
@@ -175,9 +180,17 @@ def parse(level, geom):
         pos, nor, hemi = V["pos"][sl], V["nor"][sl], V["hemi"][sl]
         light = np.zeros((vb_cnt, 4), np.uint8)   # static r, g, b + hemi
         sun = np.zeros(vb_cnt, np.uint8)
+        inst = None
         if O_TREEDEF2 in sub and len(sub[O_TREEDEF2]) >= 64:
             td = sub[O_TREEDEF2]
             m = np.frombuffer(td, "<f4", 16).reshape(4, 4)   # row vectors: v * M
+            key = bytes(td[:64])
+            inst = inst_of.get(key)
+            if inst is None:
+                inst = inst_of[key] = len(instances)
+                instances.append({"kind": "prop", "matrix": m.astype(np.float64).copy(), "matrix0": m.astype(np.float64).copy(),
+                                  "parts": [], "visuals": [], "model": []})
+            pos0, nor0 = pos, nor
             pos = pos @ m[:3, :3] + m[3, :3]
             nor = nor @ m[:3, :3]
             if len(td) >= 104:   # c_scale, c_bias: rgb, hemi, sun; the vertex factor is the normal's alpha
@@ -192,7 +205,21 @@ def parse(level, geom):
         else:
             light[:, 3] = hemi
         uv = V["uv"][sl]
-        gr = groups.setdefault(shader, {"pos": [], "nor": [], "uv": [], "uv2": [], "light": [], "sun": [], "idx": [], "n": 0})
+        gr = groups.setdefault(shader, {"pos": [], "nor": [], "uv": [], "uv2": [], "light": [], "sun": [], "idx": [], "inst": [], "n": 0})
+        ntri = ib_cnt // 3
+        if inst is not None:
+            I = instances[inst]
+            part = {"shader": shader, "first": gr["n"], "count": vb_cnt, "pos0": np.asarray(pos0, np.float32),
+                    "nor0": np.asarray(nor0, np.float32), "visual": vi, "factor": hemi.astype(np.float32) / 255,
+                    "idx": ibs[ib][ib_off:ib_off + ib_cnt].reshape(-1, 3),     # triangles over pos0 (a view, shared)
+                    "uv0": uv}
+            if len(td) >= 104:
+                part["c_scale"] = np.frombuffer(td, "<f4", 5, 64).copy()
+                part["c_bias"] = np.frombuffer(td, "<f4", 5, 84).copy()
+            I["parts"].append(part)
+            I["visuals"].append(vi)
+            I["model"].append((vb, vb_off, ib, ib_off))
+        gr["inst"].append(np.full(ntri, -1 if inst is None else inst, np.int32))
         gr["pos"].append(pos)
         gr["nor"].append(nor)
         gr["uv"].append(uv)
@@ -202,14 +229,44 @@ def parse(level, geom):
         gr["idx"].append(ibs[ib][ib_off:ib_off + ib_cnt].astype(np.uint32) + gr["n"])
         gr["n"] += vb_cnt
         shown += 1
+        if keep_visuals and inst is None:     # the decompiler needs the static geometry visual by visual
+            visuals_geo.append({"visual": vi, "shader": shader, "pos": pos, "nor": nor, "uv": uv,
+                                "idx": ibs[ib][ib_off:ib_off + ib_cnt].reshape(-1, 3), "lit": light, "sun": sun})
     meshes = []
+    mesh_of = {}
     for si, gr in groups.items():
         shader, texture, lmap = split_shader(shaders[si] if si < len(shaders) else "")
         idx = np.concatenate(gr["idx"])
         if len(idx):
+            mesh_of[si] = len(meshes)
             meshes.append({"pos": np.concatenate(gr["pos"]).astype(np.float32), "nor": np.concatenate(gr["nor"]).astype(np.float32),
                            "uv": np.concatenate(gr["uv"]).astype(np.float32), "uv2": np.concatenate(gr["uv2"]).astype(np.float32),
                            "light": np.concatenate(gr["light"]), "sun": np.concatenate(gr["sun"]), "lmap": lmap,
-                           "idx": idx.reshape(-1, 3), "texture": texture, "shader": shader})
-    return {"version": version, "meshes": meshes, "visuals": total, "shown": shown, "skipped": skipped, "shaders": len(shaders),
+                           "idx": idx.reshape(-1, 3), "texture": texture, "shader": shader, "inst": np.concatenate(gr["inst"])})
+    # instances: parts point at their mesh; the same model (vertex and index ranges) placed many times gets one number
+    models = {}
+    for k, I in enumerate(instances):
+        I["id"] = k
+        I["parts"] = [dict(p, mesh=mesh_of[p["shader"]]) for p in I["parts"] if p["shader"] in mesh_of]
+        I["textures"] = sorted({meshes[p["mesh"]]["texture"] for p in I["parts"]})
+        I["model"] = models.setdefault(tuple(sorted(I["model"])), len(models))
+        pts = np.concatenate([p["pos0"] @ I["matrix"][:3, :3].astype(np.float32) + I["matrix"][3, :3].astype(np.float32)
+                              for p in I["parts"]]) if I["parts"] else np.zeros((1, 3), np.float32)
+        I["bbox"] = (pts.min(0), pts.max(0))
+    copies = {}
+    for I in instances:
+        copies[I["model"]] = copies.get(I["model"], 0) + 1
+    for I in instances:
+        I["copies"] = copies[I["model"]]
+    sun = None
+    LIGHTS = 6
+    if LIGHTS in top:      # the sun: the directional light among the level's lights (u32 controller + D3DLIGHT9)
+        lt = top[LIGHTS]
+        for q in range(0, len(lt) - 107, 108):
+            if struct.unpack_from("<I", lt, q + 4)[0] == 3:
+                sun = np.array(struct.unpack_from("<3f", lt, q + 68), np.float64)
+                break
+    out_extra = {"visuals_geo": visuals_geo, "shader_names": shaders} if keep_visuals else {}
+    return {**out_extra, "version": version, "meshes": meshes, "instances": instances, "sun": sun, "visuals": total, "shown": shown, "skipped": skipped,
+            "shaders": len(shaders),
             "verts": sum(len(m["pos"]) for m in meshes), "tris": sum(len(m["idx"]) for m in meshes)}
