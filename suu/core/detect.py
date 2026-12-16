@@ -71,13 +71,17 @@ def detect_game(vfs):
         return pick("build", m.group(1))
     if any(a.info.get("layout") in ("xrp", "xp", "build") for a in vfs.archives):
         return pick("build")
+    # Shadow of Chernobyl: the region by the key of its archive tables (the world and the Russian editions share the
+    # engine and the levels; they differ in voices, texts and patches)
+    keys = {a.info.get("encrypted") for a in vfs.archives} - {None, ""}
+    region = {"ww": "WW", "ru": "RU"}.get(next(iter(keys))) if len(keys) == 1 else ""
     for base in ("gamedata/levels/", "levels/"):
         if has(base + "zaton") or has(base + "jupiter"):
             return pick("cop")
         if has(base + "marsh") or has(base + "red_forest"):
             return pick("cs")
         if has(base + "l01_escape"):
-            return pick("soc")
-    if any(a.info.get("encrypted") for a in vfs.archives):
-        return pick("soc")
+            return pick("soc", region)
+    if keys:
+        return pick("soc", region)
     return "", ""
