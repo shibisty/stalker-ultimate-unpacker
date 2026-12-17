@@ -2,6 +2,7 @@
 import html
 import json
 import os
+import time
 import struct
 import shutil
 import tempfile
@@ -10,8 +11,8 @@ import numpy as np
 
 from PyQt6.QtCore import QMimeData, QSettings, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QDrag, QGuiApplication
-from PyQt6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFileIconProvider, QFrame, QGridLayout, QHBoxLayout, QLabel,
-                             QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QSplitter,
+from PyQt6.QtWidgets import (QApplication, QFileDialog, QFileIconProvider, QFrame, QGridLayout, QHBoxLayout, QLabel,
+                             QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QProgressDialog, QPushButton, QScrollArea,
                              QStackedWidget, QTextBrowser, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from .. import APP_NAME, APP_VERSION
@@ -25,6 +26,7 @@ try:
     from .glview import GLView
 except Exception:  # noqa: BLE001 - no QtOpenGL: the software view is used
     GLView = None
+from .placing import PlacingMixin
 from .previews import AudioView, HexView, ImageView, ModelView, TextView, decode_text, human, kind_of
 
 PREVIEW_LIMIT = 256 * 1024 * 1024
@@ -111,10 +113,18 @@ class Tree(QTreeWidget):
 class _Card(CardButton, QPushButton):
     pass
 
-class MainWindow(QMainWindow):
+class MainWindow(PlacingMixin, QMainWindow):
     def __init__(self):
         super().__init__()
-        self.settings = QSettings("shibisty", "StalkerUltimateUnpacker")
+        from ..core import workspace
+        prof = workspace.profile_path()
+        fresh = not os.path.isfile(prof)
+        self.settings = QSettings(prof, QSettings.Format.IniFormat)     # unpacker.ini: the user's profile
+        if fresh:
+            workspace.migrate_registry(self.settings)
+        self.save, self.save_source = {}, None                            # the .usave of the opened source
+        self._carry_state = None                                          # cameras taken over by compiled <-> SDK
+        self._view_node = None                                            # the 3D file the view shows
         self.vfs = None
         self.task = None
         self._search_mode = False
@@ -139,6 +149,7 @@ class MainWindow(QMainWindow):
         self._load_task = None
         self._base_rows = []
         self._bg = set()   # running background loads (kept referenced until they finish)
+        self._info_cache = {}   # what was read once, kept until the files change (F5 / Cache -> Re-read drops it)
         self._load_show = QTimer(self)
         self._load_show.setSingleShot(True)
         self._load_show.setInterval(150)
@@ -159,12 +170,28 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ UI
     def build_ui(self):
+        """Menu bar, tool bar, the start page or the viewport in the centre, the panels in docks around it.
+        Called again on a language or theme change: the dock layout is saved first and put back."""
         QApplication.instance().setStyleSheet(theme.qss(self.theme))
-        self.setWindowTitle(APP_NAME)
+        old = getattr(self, "zones", None)
+        if old is not None:
+            old.save()
+            for d in old.docks():
+                self.removeDockWidget(d)
+                d.setParent(None)          # gone at once: the new docks take the same names in the saved state
+                d.deleteLater()
+            old.deleteLater()
+        if getattr(self, "toolbar", None) is not None:
+            self.removeToolBar(self.toolbar)
+            self.toolbar.setParent(None)
+            self.toolbar.deleteLater()
         self.stack = QStackedWidget()
         self.setCentralWidget(self.stack)
         self.stack.addWidget(self._start_page())
-        self.stack.addWidget(self._browser_page())
+        self.stack.addWidget(self._centre_page())
+        self._build_docks()
+        self._build_menu()
+        self._build_toolbar()
         self.statusBar().showMessage("")
         self.status_bar = QProgressBar()
         self.status_bar.setMaximumWidth(220)
@@ -172,28 +199,134 @@ class MainWindow(QMainWindow):
         self.status_bar.setTextVisible(False)
         self.status_bar.hide()
         self.statusBar().addPermanentWidget(self.status_bar)
+        self.zones.restore()
         if self.vfs:
             self._populate()
-            self.stack.setCurrentIndex(1)
+            self._set_page(1)
+        else:
+            self._set_page(0)
+        self._update_title()
 
-    def _tools(self):
-        """Theme button + language list (shared by both pages)."""
-        w = QWidget()
-        lay = QHBoxLayout(w)
-        lay.setContentsMargins(0, 0, 0, 0)
-        c = QPushButton(tr("btn.cache"))
-        c.clicked.connect(self._cache_dialog)
-        lay.addWidget(c)
-        b = QPushButton(tr("btn.theme_light") if self.theme == "dark" else tr("btn.theme_dark"))
-        b.clicked.connect(self._toggle_theme)
-        combo = QComboBox()
+    # ---- the menu bar (File, Windows, Languages, Themes, Cache, Docs) and the tool bar
+    def _act(self, text, slot, shortcut=None, tip=None):
+        from PyQt6.QtGui import QAction
+        a = QAction(text, self)
+        a.triggered.connect(lambda _c=False: slot())
+        if shortcut:
+            a.setShortcut(shortcut)
+        if tip:
+            a.setToolTip(tip)
+        return a
+
+    def _build_menu(self):
+        from PyQt6.QtGui import QAction, QActionGroup
+        mb = self.menuBar()
+        mb.clear()
+        self.acts = acts = {
+            "home": self._act(tr("menu.home"), self.go_home, "Ctrl+H"),
+            "folder": self._act(tr("btn.open_folder"), self.choose_folder, "Ctrl+O"),
+            "file": self._act(tr("btn.open_file"), self.choose_file, "Ctrl+Shift+O"),
+            "unpack_sel": self._act(tr("btn.unpack_sel"), self.unpack_selected, "Ctrl+E"),
+            "unpack_all": self._act(tr("btn.unpack_all"), self.unpack_all, "Ctrl+Shift+E"),
+        }
+        m = mb.addMenu(tr("menu.file"))
+        m.addAction(acts["home"])
+        m.addAction(acts["folder"])
+        m.addAction(acts["file"])
+        self.recent_menu = m.addMenu(tr("menu.recent"))
+        self.recent_menu.aboutToShow.connect(self._fill_recent_menu)
+        m.addSeparator()
+        m.addAction(acts["unpack_sel"])
+        m.addAction(acts["unpack_all"])
+        m.addSeparator()
+        m.addAction(self._act(tr("menu.exit"), self.close, "Ctrl+Q"))
+        m = mb.addMenu(tr("menu.windows"))
+        for d in self.zones.docks():
+            m.addAction(d.toggleViewAction())
+        m.addSeparator()
+        m.addAction(self._act(tr("menu.reset_layout"), self.zones.reset))
+        m = mb.addMenu(tr("menu.languages"))
+        g = QActionGroup(self)
         for code, name in i18n.languages():
-            combo.addItem(name, code)
-        combo.setCurrentIndex(max(0, combo.findData(i18n.current)))
-        combo.activated.connect(lambda i: self._set_lang(combo.itemData(i)))
-        lay.addWidget(b)
-        lay.addWidget(combo)
-        return w
+            a = QAction(name, self, checkable=True)
+            a.setChecked(code == i18n.current)
+            a.triggered.connect(lambda _c=False, c=code: self._set_lang(c))
+            g.addAction(a)
+            m.addAction(a)
+        m = mb.addMenu(tr("menu.themes"))
+        g = QActionGroup(self)
+        for key in ("dark", "light"):
+            a = QAction(tr("theme." + key), self, checkable=True)
+            a.setChecked(self.theme == key)
+            a.triggered.connect(lambda _c=False, k=key: self._set_theme(k))
+            g.addAction(a)
+            m.addAction(a)
+        m = mb.addMenu(tr("menu.cache"))
+        m.addAction(self._act(tr("btn.cache"), self._cache_dialog))
+        m.addAction(self._act(tr("menu.reread"), self._reread, "F5", tr("menu.reread_tip")))
+        m.setToolTipsVisible(True)
+        mb.addAction(self._act(tr("menu.docs"), self._open_docs, "F1"))
+
+    def _build_toolbar(self):
+        from PyQt6.QtWidgets import QToolBar
+        bar = QToolBar(tr("menu.toolbar"))
+        bar.setObjectName("toolbar_main")
+        bar.setMovable(False)
+        bar.setFloatable(False)
+        bar.toggleViewAction().setEnabled(False)
+        for k in ("home", "folder", "file"):
+            bar.addAction(self.acts[k])
+        bar.addSeparator()
+        bar.addAction(self.acts["unpack_sel"])
+        bar.addAction(self.acts["unpack_all"])
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, bar)
+        self.toolbar = bar
+
+    def _fill_recent_menu(self):
+        m = self.recent_menu
+        m.clear()
+        for path, game in self._recent()[:12]:
+            m.addAction(f"{game}  —  {path}" if game else path).triggered.connect(lambda _c=False, p=path: self.open_path(p))
+        if m.isEmpty():
+            m.addAction(tr("menu.no_recent")).setEnabled(False)
+
+    def _open_docs(self):
+        from .docs_window import DocsWindow
+        w = getattr(self, "_docs_win", None)
+        if w is None or w.property("lang") != i18n.current:
+            w = self._docs_win = DocsWindow(self)
+            w.setProperty("lang", i18n.current)
+        w.show()
+        w.raise_()
+        w.activateWindow()
+
+    def _set_page(self, i):
+        """0 - the start page (no panels around it), 1 - the viewport with the panels."""
+        self.stack.setCurrentIndex(i)
+        z = self.zones
+        if i == 0 and not z.paused:
+            z.save()
+            z.paused = True
+            self._docks_shown = [d for d in z.docks() if not d.isHidden()]
+            for d in z.docks():
+                d.hide()
+        elif i == 1 and z.paused:
+            for d in getattr(self, "_docks_shown", z.docks()):
+                d.show()
+            z.paused = False
+        for k in ("unpack_sel", "unpack_all"):
+            self.acts[k].setEnabled(i == 1)
+
+    def _update_title(self, node=None):
+        """The window title says what is open: the file, the game, its folder or archive."""
+        parts = []
+        node = node if node is not None else self._cur
+        if node is not None and self.vfs is not None:
+            parts.append(node.path or node.name)
+        if self.vfs is not None:
+            parts.append(f"{self.vfs.game[1] or tr('status.unknown_game')}  ·  {self.vfs.source}")
+        parts.append(f"{APP_NAME} {APP_VERSION}")
+        self.setWindowTitle("  —  ".join(parts))
 
     def _start_page(self):
         page = QWidget()
@@ -222,7 +355,6 @@ class MainWindow(QMainWindow):
         title.setObjectName("title")
         head.addWidget(title)
         head.addStretch(1)
-        head.addWidget(self._tools())
         col.addLayout(head)
         hint = QLabel(tr("start.hint"))
         hint.setProperty("muted", True)
@@ -322,36 +454,64 @@ class MainWindow(QMainWindow):
                 gc.append(c)
         section(tr("start.games"), gc)
 
-    def _browser_page(self):
-        page = QWidget()
-        page.setObjectName("page")
-        lay = QVBoxLayout(page)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(0)
-        top = QFrame()
-        top.setObjectName("topbar")
-        tl = QHBoxLayout(top)
-        tl.setContentsMargins(8, 6, 8, 6)
-        for key, slot, primary in (("btn.home", self.go_home, False), ("btn.open_folder", self.choose_folder, False),
-                                   ("btn.open_file", self.choose_file, False), ("btn.unpack_sel", self.unpack_selected, True),
-                                   ("btn.unpack_all", self.unpack_all, False)):
-            b = QPushButton(tr(key))
-            if primary:
-                b.setObjectName("primary")
-            b.clicked.connect(slot)
-            tl.addWidget(b)
-        self.game_label = QLabel("")
-        self.game_label.setProperty("muted", True)
-        self.game_label.setMinimumWidth(0)
-        self.game_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        tl.addSpacing(10)
-        tl.addWidget(self.game_label, 1)
-        tl.addWidget(self._tools())
-        lay.addWidget(top)
+    def _centre_page(self):
+        """The centre: only the viewport (and the other previews); what is open is in the window title."""
+        mid = QWidget()
+        mid.setObjectName("page")
+        ml = QVBoxLayout(mid)
+        ml.setContentsMargins(0, 0, 0, 0)
+        self.views = QStackedWidget()
+        self.v_msg = QLabel(tr("view.empty"))
+        self.v_msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.v_msg.setProperty("muted", True)
+        self.v_msg.setWordWrap(True)
+        self.v_text, self.v_hex, self.v_image = TextView(), HexView(), ImageView()
+        self.v_audio, self.v_model = AudioView(self.settings), ModelView()
+        self.v_load = QWidget()
+        ll2 = QVBoxLayout(self.v_load)
+        ll2.addStretch(1)
+        self.load_label = QLabel("")
+        self.load_label.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom)
+        self.load_label.setWordWrap(True)
+        # three lines kept for the text and a fixed width: long file names and counters do not get cut or jump
+        self.load_label.setFixedWidth(460)
+        self.load_label.setMinimumHeight(self.load_label.fontMetrics().lineSpacing() * 3 + 6)
+        self.load_bar = QProgressBar()
+        self.load_bar.setFixedWidth(460)
+        self.load_bar.setTextVisible(False)
+        cancel = QPushButton(tr("unpack.cancel"))
+        cancel.clicked.connect(self._cancel_load)
+        for w in (self.load_label, self.load_bar, cancel):
+            ll2.addWidget(w, 0, Qt.AlignmentFlag.AlignHCenter)
+        ll2.addStretch(2)
+        self.v_gl = GLView() if GLView else None
+        if self.v_gl:
+            self.v_gl.exportRequested.connect(self._export_level)
+            self.v_gl.gameExportRequested.connect(self._export_sdk_to_game)
+            self.v_gl.recomputeRequested.connect(self._recompute)
+            self.v_gl.sceneEdited.connect(self._recompute_state)
+            self.v_gl.overlayRequested.connect(self._overlay_requested)
+            self.v_gl.decompileRequested.connect(lambda: self._decompile_level())
+        self._level_ctx = None
+        self._level_edit = None
+        self._rc_job = None
+        try:
+            from .particles_view import ParticlesView
+            self.v_particles = ParticlesView()
+        except Exception:  # noqa: BLE001 - no OpenGL widgets: particle libraries open as hex
+            self.v_particles = None
+        for v in (self.v_msg, self.v_load, self.v_text, self.v_hex, self.v_image, self.v_audio, self.v_model) + \
+                ((self.v_gl,) if self.v_gl else ()) + ((self.v_particles,) if self.v_particles else ()):
+            self.views.addWidget(v)
+        ml.addWidget(self.views, 1)
+        return mid
 
-        split = QSplitter(Qt.Orientation.Horizontal)
-        lay.addWidget(split, 1)
-        # left: filter + tree
+    def _build_docks(self):
+        """The panels: files (left), scene and properties (right), log (bottom) - each a dock, tabs dragged
+        between zones, sizes and places kept in unpacker.ini."""
+        from .zones import Zones
+        self.zones = Zones(self, self.settings)
+        # files: filter + tree
         left = QWidget()
         left.setObjectName("panel")
         ll = QVBoxLayout(left)
@@ -371,92 +531,62 @@ class MainWindow(QMainWindow):
         self.tree.itemSelectionChanged.connect(self._sel_timer.start)
         self.tree.customContextMenuRequested.connect(self._menu)
         ll.addWidget(self.tree, 1)
-        split.addWidget(left)
-        # centre: preview
-        mid = QWidget()
-        mid.setObjectName("page")
-        ml = QVBoxLayout(mid)
-        ml.setContentsMargins(8, 6, 8, 6)
-        self.file_title = QLabel("")
-        self.file_title.setObjectName("fileTitle")
-        self.file_title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        ml.addWidget(self.file_title)
-        self.views = QStackedWidget()
-        self.v_msg = QLabel(tr("view.empty"))
-        self.v_msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.v_msg.setProperty("muted", True)
-        self.v_msg.setWordWrap(True)
-        self.v_text, self.v_hex, self.v_image = TextView(), HexView(), ImageView()
-        self.v_audio, self.v_model = AudioView(self.settings), ModelView()
-        self.v_load = QWidget()
-        ll2 = QVBoxLayout(self.v_load)
-        ll2.addStretch(1)
-        self.load_label = QLabel("")
-        self.load_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.load_label.setWordWrap(True)
-        self.load_bar = QProgressBar()
-        self.load_bar.setMaximumWidth(420)
-        self.load_bar.setTextVisible(False)
-        cancel = QPushButton(tr("unpack.cancel"))
-        cancel.clicked.connect(self._cancel_load)
-        for w in (self.load_label, self.load_bar, cancel):
-            ll2.addWidget(w, 0, Qt.AlignmentFlag.AlignHCenter)
-        ll2.addStretch(2)
-        self.v_gl = GLView() if GLView else None
-        if self.v_gl:
-            self.v_gl.exportRequested.connect(self._export_level)
-            self.v_gl.recomputeRequested.connect(self._recompute)
-            self.v_gl.sceneEdited.connect(self._recompute_state)
-            self.v_gl.overlayRequested.connect(self._overlay_requested)
-            self.v_gl.decompileRequested.connect(lambda: self._decompile_level())
-        self._level_ctx = None
-        self._level_edit = None
-        self._rc_job = None
-        try:
-            from .particles_view import ParticlesView
-            self.v_particles = ParticlesView()
-        except Exception:  # noqa: BLE001 - no OpenGL widgets: particle libraries open as hex
-            self.v_particles = None
-        for v in (self.v_msg, self.v_load, self.v_text, self.v_hex, self.v_image, self.v_audio, self.v_model) + \
-                ((self.v_gl,) if self.v_gl else ()) + ((self.v_particles,) if self.v_particles else ()):
-            self.views.addWidget(v)
-        ml.addWidget(self.views, 1)
-        split.addWidget(mid)
-        # right: properties
-        right = QWidget()
-        right.setObjectName("panel")
-        rl = QVBoxLayout(right)
-        rl.setContentsMargins(8, 8, 8, 8)
-        props_box = QWidget()
-        pl = QVBoxLayout(props_box)
-        pl.setContentsMargins(0, 0, 0, 0)
-        h = QLabel(tr("prop.title").upper())
-        h.setObjectName("h2")
-        pl.addWidget(h)
-        self.props = QTextBrowser()
-        self.props.setFrameShape(QFrame.Shape.NoFrame)
-        self.props.setOpenLinks(False)
-        pl.addWidget(self.props, 1)
-        # a level's scene above the properties: its objects, selectable and editable
-        self.right_split = QSplitter(Qt.Orientation.Vertical)
+        self.zones.add("files", left, tr("dock.files"))
+        # scene: a level's objects, selectable and editable, with the view's transform panel
+        self.scene_stack = QStackedWidget()
+        self.scene_stack.setObjectName("panel")
+        none = QLabel(tr("dock.no_scene"))
+        none.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        none.setWordWrap(True)
+        none.setProperty("muted", True)
+        self.scene_stack.addWidget(none)
         self.outliner = None
         if self.v_gl:
             from .outliner import Outliner
             self.outliner = Outliner(self.v_gl)
             self.v_gl.dock_inspector(self.outliner.panel_slot)
-            self.outliner.hide()
-            self.right_split.addWidget(self.outliner)
-        self.right_split.addWidget(props_box)
+            self.outliner.follow.setChecked(self.settings.value("outliner_follow", "false") in (True, "true"))
+            self.outliner.follow.toggled.connect(lambda on: self.settings.setValue("outliner_follow", bool(on)))
+            self.scene_stack.addWidget(self.outliner)
+        self.zones.add("scene", self.scene_stack, tr("dock.scene"))
+        # properties
+        props_box = QWidget()
+        props_box.setObjectName("panel")
+        pl = QVBoxLayout(props_box)
+        pl.setContentsMargins(8, 6, 8, 6)
+        self.props = QTextBrowser()
+        self.props.setFrameShape(QFrame.Shape.NoFrame)
+        self.props.setOpenLinks(False)
+        pl.addWidget(self.props, 1)
+        self.zones.add("props", props_box, tr("prop.title"))
+        # log: what the status bar said, kept
+        from PyQt6.QtWidgets import QPlainTextEdit
+        self.log = QPlainTextEdit()
+        self.log.setObjectName("log")
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(5000)
+        for line in getattr(self, "_log_lines", []):
+            self.log.appendPlainText(line)
+        self.zones.add("log", self.log, tr("dock.log"))
+        self._build_place_docks()
+        try:
+            self.statusBar().messageChanged.disconnect(self._log_status)
+        except TypeError:
+            pass
+        self.statusBar().messageChanged.connect(self._log_status)
+
+    def _log_status(self, text):
+        text = (text or "").strip()
+        if not text or text == getattr(self, "_log_last", None):
+            return
+        self._log_last = text
+        line = time.strftime("%H:%M:%S  ") + text
+        self._log_lines = (getattr(self, "_log_lines", []) + [line])[-5000:]
+        self.log.appendPlainText(line)
+
+    def _scene_shown(self, on):
         if self.outliner is not None:
-            self.right_split.setStretchFactor(0, 1)
-            self.right_split.setStretchFactor(1, 0)
-        rl.addWidget(self.right_split, 1)
-        split.addWidget(right)
-        split.setStretchFactor(0, 0)
-        split.setStretchFactor(1, 1)
-        split.setStretchFactor(2, 0)
-        split.setSizes([340, 700, 300])
-        return page
+            self.scene_stack.setCurrentWidget(self.outliner if on else self.scene_stack.widget(0))
 
     # ------------------------------------------------------------------ settings
     def _recent(self):
@@ -465,8 +595,10 @@ class MainWindow(QMainWindow):
         except (ValueError, TypeError):
             return []
 
-    def _toggle_theme(self):
-        self.theme = "light" if self.theme == "dark" else "dark"
+    def _set_theme(self, key):
+        if key == self.theme:
+            return
+        self.theme = key
         self.settings.setValue("theme", self.theme)
         self._rebuild()
 
@@ -483,7 +615,16 @@ class MainWindow(QMainWindow):
             self._preview(cur)
 
     def closeEvent(self, e):
+        self._remember_view()
+        job = getattr(self, "_bg_cancel", None)
+        if job is not None:                 # a long job in the background (decompiling): it stops at its next step
+            job["cancel"] = True
         self.settings.setValue("geometry", self.saveGeometry())
+        self.zones.save()
+        for t in list(self._bg) + ([self.task] if self.task else []):   # loads still running stop at their next step
+            t.cancel = True
+        for t in list(self._bg) + ([self.task] if self.task else []):
+            t.wait(4000)
         self.v_audio.stop()
         shutil.rmtree(os.path.join(cache_dir(), "drag"), ignore_errors=True)
         super().closeEvent(e)
@@ -492,7 +633,7 @@ class MainWindow(QMainWindow):
     def go_home(self):
         self.v_audio.stop()
         self._fill_cards()
-        self.stack.setCurrentIndex(0)
+        self._set_page(0)
 
     def choose_folder(self):
         d = QFileDialog.getExistingDirectory(self, tr("btn.open_folder"), self.settings.value("last_dir", ""))
@@ -548,13 +689,19 @@ class MainWindow(QMainWindow):
             return
         if self.vfs:
             self.vfs.close()
+        self._info_cache.clear()
+        self._remember_view()
         self.vfs = vfs
         self._cur = None
+        from ..core import workspace
+        self.save_source, self.save = path, workspace.load_save(path)
         game = vfs.game[1]
         if select is None:
             self.settings.setValue("recent_json", json.dumps([[path, game]] + [r for r in self._recent() if r[0] != path][:11]))
         self._populate()
-        self.stack.setCurrentIndex(1)
+        self._set_page(1)
+        if select is None and self.save.get("last_file"):     # what was open last time
+            QTimer.singleShot(0, lambda p=self.save["last_file"]: self._reveal(p))
         if select:
             for i in range(self.tree.topLevelItemCount()):
                 it = self.tree.topLevelItem(i)
@@ -573,15 +720,13 @@ class MainWindow(QMainWindow):
         self.tree.clear()
         self._add_children(self.tree.invisibleRootItem(), v.root)
         game = v.game[1] or tr("status.unknown_game")
-        self.game_label.setText(f"{game}  ·  {v.source}")
-        self.setWindowTitle(f"{v.title} — {APP_NAME}")
+        self._update_title()
         msg = tr("status.mounted", game=game, a=len(v.archives), f=sum(len(a.entries) for a in v.archives))
         if v.errors:
             msg += "  ·  " + tr("status.errors", n=len(v.errors)) + ": " + "; ".join(v.errors[:3])
         self.statusBar().showMessage(msg)
         self.views.setCurrentWidget(self.v_msg)
         self.v_msg.setText(tr("view.empty"))
-        self.file_title.setText("")
         self.props.setHtml("")
         # one top folder (a single archive with "gamedata"): open it
         if self.tree.topLevelItemCount() == 1:
@@ -617,6 +762,7 @@ class MainWindow(QMainWindow):
             item.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.DontShowIndicator)
 
     def _apply_filter(self):
+        """The search runs in a worker (big games take a while); the answer for a text is kept until the files change."""
         if not self.vfs:
             return
         text = self.filter.text().strip()
@@ -624,12 +770,25 @@ class MainWindow(QMainWindow):
             if self._search_mode:
                 self._populate_keep_filter()
             return
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            limit = 3000
-            res = self.vfs.search(text, limit)
-        finally:
-            QApplication.restoreOverrideCursor()
+        limit = 3000
+        self._search_token = getattr(self, "_search_token", 0) + 1
+        token, vfs = self._search_token, self.vfs
+        cache = self._info_cache.setdefault("search", {})
+        if text.lower() in cache:
+            self._search_done(token, text, cache[text.lower()], limit)
+            return
+        self.found.setText(tr("tree.searching"))
+        self.found.show()
+        task = Task(lambda _t: vfs.search(text, limit), self)
+        task.done.connect(lambda res, err: err is None and vfs is self.vfs and
+                          (cache.__setitem__(text.lower(), res), self._search_done(token, text, res, limit)))
+        task.finished.connect(lambda: self._bg.discard(task))
+        self._bg.add(task)
+        task.start()
+
+    def _search_done(self, token, text, res, limit):
+        if token != self._search_token or self.filter.text().strip() != text:
+            return   # typed on meanwhile
         self._search_mode = True
         self.tree.clear()
         self.tree.invisibleRootItem().addChildren([self._item(n, rel) for n, rel in res])
@@ -652,19 +811,79 @@ class MainWindow(QMainWindow):
     def _row(self, k, v):
         return f'<tr><td style="color:{theme.palette()["muted"]};padding:2px 10px 2px 0;white-space:nowrap">{html.escape(str(k))}</td><td>{html.escape(str(v))}</td></tr>'
 
+    # ------------------------------------------------------------------ saves
+    def _remember_view(self):
+        """The 3D file on screen: its views go into the save (and the save to disk)."""
+        node = self._view_node
+        if node is None or self.save_source is None or self.v_gl is None or not self.v_gl.ok:
+            return
+        try:
+            self.save.setdefault("files", {})[node.path] = self.v_gl.view_state()
+        except Exception:  # noqa: BLE001 - nothing to keep
+            return
+        self._write_save()
+
+    def _write_save(self):
+        if self.save_source is not None:
+            from ..core import workspace
+            workspace.write_save(self.save_source, self.save)
+
+    def _restore_view(self, node):
+        """After a 3D file is shown: its saved views, or the cameras carried over from its compiled / SDK twin."""
+        self._view_node = node
+        carry, self._carry_state = self._carry_state, None
+        if carry is not None:
+            self.v_gl.apply_view_state(carry, cameras_only=True)
+            return
+        st = (self.save.get("files") or {}).get(node.path)
+        if st:
+            self.v_gl.apply_view_state(st)
+
+    def _reveal(self, path):
+        """Open the tree down to a file and show it."""
+        parts = [p for p in path.split("/") if p]
+        parent = self.tree.invisibleRootItem()
+        it = None
+        for part in parts:
+            found = None
+            if parent is not self.tree.invisibleRootItem() and not parent.childCount():
+                self._expand(parent)
+            for i in range(parent.childCount()):
+                c = parent.child(i)
+                n = c.data(0, NODE)
+                if n is not None and n.name.lower() == part.lower():
+                    found = c
+                    break
+            if found is None:
+                return False
+            if found is not it and parent is not self.tree.invisibleRootItem():
+                parent.setExpanded(True)
+            it, parent = found, found
+        if it is not None:
+            self.tree.setCurrentItem(it)
+            self.tree.scrollToItem(it)
+            return True
+        return False
+
     def _preview(self, node):
         """Show a file: the properties at once, the content after a background load (reading from an archive,
         unpacking, parsing a model or a level) - the window stays responsive, a progress bar shows the stages."""
+        self._remember_view()
+        self._view_node = None
+        if self.save_source is not None and node is not None and not node.is_dir:
+            self.save["last_file"] = node.path
+            self._write_save()
         self._cur = node
         self._load_token += 1
         if self._load_task is not None:
             self._load_task.cancel = True   # the old load stops at its next stage; its result is dropped
         self.v_audio.stop()
         if self.outliner is not None:
-            self.outliner.hide()
+            self._scene_shown(False)
+        self._set_place_ctx(None)
         if self.v_gl and self.views.currentWidget() is self.v_gl:
             self.v_gl.clear()   # free the buffers of the previous model or level
-        self.file_title.setText(node.path or node.name)
+        self._update_title(node)
         rows = [(tr("prop.path"), node.path)]
         if node.is_dir:
             rows.append((tr("prop.type"), tr("prop.folder")))
@@ -690,6 +909,10 @@ class MainWindow(QMainWindow):
             self._msg(tr("view.too_big", s=human(node.size)))
             return
         token, gl = self._load_token, bool(self.v_gl and self.v_gl.ok)
+        hit = self._cache_get(node)
+        if hit is not None:            # read before and not changed since: shown at once, no reading or parsing
+            self._load_done(token, node, hit, None)
+            return
         self.load_label.setText(tr("load.reading", name=node.name))
         self.load_bar.setRange(0, 0)
         self._load_show.start()   # the progress page appears only if the load takes a while (no flicker)
@@ -941,6 +1164,7 @@ class MainWindow(QMainWindow):
                 r["particles"] = self._level_particles(node, ps, r)
             except Exception as e:  # noqa: BLE001 - the level is shown without its particles
                 r["particles"] = {"error": str(e)}
+        r["sky"] = self._sky_catalog(node)
         stage(5, N, tr("load.vertices"))
         r["prep"] = GLView.prepare_scene(r["meshes"], r.get("instances"))
         # every texture of the level asked for now: a solid 7z cuts them out while the geometry goes to the card
@@ -1041,6 +1265,29 @@ class MainWindow(QMainWindow):
                 return cache[f.path]
         return None
 
+    def _sky_catalog(self, node):
+        """Weathers and sky cube maps of the game the level belongs to (an SDK scene in rawdata/: the game next to it)."""
+        from ..core import sky
+        root = self._gamedata_root(node.path)
+        if "rawdata/" in node.path:
+            root = node.path.split("rawdata/")[0] + "gamedata/"
+        vfs = self.vfs
+
+        def read(p):
+            n = vfs.find(root + p)
+            return n.read() if n is not None and not n.is_dir else None
+
+        def listdir(p):
+            n = vfs.find((root + p).rstrip("/"))
+            if n is None or not n.is_dir:
+                return []
+            n.ensure_listed()
+            return [c.name for c in (n.children or {}).values() if not c.is_dir]
+        try:
+            return sky.catalog(read, listdir)
+        except Exception:  # noqa: BLE001 - the level is shown without the sky menu
+            return []
+
     def _sdk_particle_lib(self, node):
         """An SDK scene in rawdata/: the particles of the game next to it."""
         lib = self.particle_library(node)
@@ -1087,19 +1334,10 @@ class MainWindow(QMainWindow):
         if self.outliner is None:
             return
         if not instances:
-            self.outliner.hide()
+            self._scene_shown(False)
             return
         self.outliner.fill(self.v_gl.instances())
-        self.outliner.show()
-        h = sum(self.right_split.sizes()) or 800
-        self.right_split.setSizes([int(h * 0.72), int(h * 0.28)])
-        splitter = self.right_split.parentWidget()
-        while splitter is not None and not isinstance(splitter, QSplitter):
-            splitter = splitter.parentWidget()
-        if splitter is not None:                     # room for the scene list and the transform panel
-            sz = splitter.sizes()
-            if len(sz) == 3 and sz[2] < 360:
-                splitter.setSizes([sz[0], max(300, sz[1] - (360 - sz[2])), 360])
+        self._scene_shown(True)
 
     def _export_level(self):
         """The moved props and spawn objects -> level, level.spawn and all.spawn in a folder taken as gamedata,
@@ -1107,12 +1345,63 @@ class MainWindow(QMainWindow):
         from .export_dialog import ExportDialog
         ctx = self._level_ctx
         g = self.v_gl
-        if getattr(self, "_sdk_ctx", None) is not None and g.edited:
+        if getattr(self, "_sdk_ctx", None) is not None and (g.edited or self._placed_list()):
             self._save_sdk_scene()
             return
         if ctx is None or not g.edited:
             return
-        ExportDialog(self, self.vfs, ctx, g.instances(), set(g.edited), self._level_edit).exec()
+        ExportDialog(self, self.vfs, ctx, g.instances(), set(g.edited), self._level_edit, placer=self).exec()
+
+    def _export_sdk_to_game(self):
+        """SDK scene -> its compiled level: moved static objects, props and spawn objects, placed spawn objects;
+        prepared in a worker (the compiled level is cut into the scene's objects again), then the export dialog."""
+        from . import game_export
+        from .export_dialog import ExportDialog
+        ctx = getattr(self, "_sdk_ctx", None)
+        twin = self._twin(ctx["node"]) if ctx else None
+        if twin is None:
+            QMessageBox.information(self, tr("ge.button"), tr("ge.no_twin"))
+            return
+        root = self._gamedata_root(twin.path)
+        level_dir = twin.parent.path[len(root):] + "/"
+        read, _ls = self._vfs_io(root)
+        scene = self.v_gl.instances()
+        dlg = QProgressDialog(tr("ge.reading"), None, 0, 100, self)
+        dlg.setWindowTitle(tr("ge.button"))
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setMinimumWidth(420)
+        state = {"p": (0, 1, tr("ge.reading"))}
+
+        def prog(i, n, what):
+            state["p"] = (i, n, what)
+
+        def tick():
+            i, n, what = state["p"]
+            dlg.setLabelText(what)
+            dlg.setValue(int(100 * i / max(1, n)))
+        timer = QTimer(self)
+        timer.timeout.connect(tick)
+        timer.start(150)
+
+        def done(r):
+            timer.stop()
+            dlg.close()
+            if isinstance(r, Exception):
+                QMessageBox.warning(self, tr("ge.button"), tr("exp.failed", e=r))
+                return
+            c = r["counts"]
+            note = tr("ge.what", s=c["static"], p=c["props"], o=c["spawn"])
+            if r["statics_matched"] < r["statics_seen"]:
+                note += "\n" + tr("ge.unmatched", n=r["statics_seen"] - r["statics_matched"])
+            note += "".join("\n" + x for x in r["notes"])
+            if not (r["edited"] or r["edit"].out or [I for I in self._placed_list()
+                                                     if I["placed"]["payload"].startswith("spawn")]):
+                QMessageBox.information(self, tr("ge.button"), note + "\n\n" + tr("ge.nothing"))
+                return
+            ExportDialog(self, self.vfs, {"node": twin}, r["instances"], r["edited"], r["edit"], placer=self,
+                         note=note).exec()
+        self._run_bg(lambda: game_export.prepare(read, level_dir, scene, prog), done)
 
     # ---- recomputation of an edited level (collision, AI grid, graph, light) in a worker thread
     def _edit_state(self):
@@ -1337,7 +1626,37 @@ class MainWindow(QMainWindow):
             n = vfs.find(root + rel)
             return n.read() if n is not None and not n.is_dir else None
         stage(0, 3, tr("load.reading", name=node.name))
-        r = sdk_scene.load(read_raw, node.path[len(root):], lambda i, n: stage(1, 3, tr("load.models", i=i, n=n)))
+        game = (root[:-len("rawdata/")] if root.lower().endswith("rawdata/") else "") + "gamedata/"
+        models, budget = {}, [self.SPAWN_TRIS]
+
+        def spawn_model(strings):
+            """A spawn object's model (meshes/<name>.ogf of the game next to rawdata), within the triangle budget."""
+            from ..core import ogf
+            for s_ in strings:
+                v = s_.strip().replace("\\", "/").lower()
+                v = v[7:] if v.startswith("meshes/") else v
+                v = v[:-4] if v.endswith(".ogf") else v
+                if not v or " " in v or "=" in v or "/" not in v:
+                    continue
+                if v not in models:
+                    n = vfs.find(game + "meshes/" + v + ".ogf")
+                    m = None
+                    if n is not None and not n.is_dir and len(models) < self.SPAWN_MODELS:
+                        try:
+                            m = ogf.parse(n.read())["meshes"]
+                        except Exception:  # noqa: BLE001 - a box then
+                            m = None
+                    models[v] = m
+                m = models[v]
+                if m:
+                    t = sum(len(x["idx"]) for x in m)
+                    if t > budget[0]:
+                        return None
+                    budget[0] -= t
+                    return v, m
+            return None
+        r = sdk_scene.load(read_raw, node.path[len(root):], lambda i, n: stage(1, 3, tr("load.models", i=i, n=n)),
+                           spawn_model)
         stage(2, 3, tr("load.vertices"))
         r["prep"] = GLView.prepare_scene(r["meshes"], r["instances"])
         game_root = root[:-len("rawdata/")] if root.lower().endswith("rawdata/") else ""
@@ -1346,22 +1665,31 @@ class MainWindow(QMainWindow):
         return {"kind": "sdklevel", "r": r, "res": res, "node": node}
 
     def _save_sdk_scene(self):
-        """Moved objects of an SDK scene -> their part files (scene_object, light, glow, way), in place on disk (a .bak
+        """Moved objects of an SDK scene -> their part files (scene_object, light, glow, way, spawn), and the objects
+        placed from the spawner and the library appended to spawn.part / scene_object.part; in place on disk (a .bak
         is kept) or, when the scene is not writable, into a chosen folder."""
         from ..core import sdk_scene
         node = self._sdk_ctx["node"]
         inst = self.v_gl.instances()
-        edited = set(self.v_gl.edited)
+        edited = {k for k in self.v_gl.edited if not inst[k].get("placed") or inst[k]["placed"].get("saved")}
         names = sorted({inst[k].get("part", "scene_object.part") for k in edited if inst[k].get("kind") == "sdk"})
         base = node.path[:-len(".level")] + "/"
+
+        def original(part_name):
+            n = self.vfs.find(base + part_name)
+            return n.read().decode("cp1251", "replace") if n is not None and not n.is_dir else ""
+        texts = {p: sdk_scene.save_part(original(p), inst, edited, p).decode("cp1251", "replace") for p in names}
+        new, done = self.placed_sdk_texts({p: texts.get(p, original(p)) for p in ("spawn.part", "scene_object.part")})
+        texts.update(new)
+        where = self.vfs.find(base + "scene_object.part")
         target_dir = None
         saved = []
-        for part_name in names:
+        for part_name, text in texts.items():
             part = self.vfs.find(base + part_name)
-            if part is None:
-                continue
-            data = sdk_scene.save_part(part.read().decode("cp1251", "replace"), inst, edited, part_name)
-            path = part.disk if part.disk and part.archive is None and os.access(os.path.dirname(part.disk), os.W_OK) else None
+            ref = part if part is not None else where
+            path = None
+            if ref is not None and ref.disk and ref.archive is None and os.access(os.path.dirname(ref.disk), os.W_OK):
+                path = os.path.join(os.path.dirname(ref.disk), part_name)
             if path is None:
                 if target_dir is None:
                     target_dir = QFileDialog.getExistingDirectory(self, tr("sdk.save"))
@@ -1372,14 +1700,18 @@ class MainWindow(QMainWindow):
                 if os.path.isfile(path) and not os.path.exists(path + ".bak"):
                     shutil.copy2(path, path + ".bak")
                 with open(path, "wb") as f:
-                    f.write(data)
+                    f.write(text.encode("cp1251", "replace"))
                 saved.append(path)
             except OSError as e:
                 QMessageBox.warning(self, tr("sdk.save"), tr("exp.failed", e=e))
                 return
+        self.placed_saved(done)
+        if any(p == "spawn.part" for p in texts) and where is not None and where.disk:
+            self._rescan_disk(os.path.dirname(where.disk))
         for I in inst:
             I["matrix0"] = I["matrix"].copy()
         self.v_gl.edited.clear()
+        self.v_gl.update_export_btn()
         self.statusBar().showMessage(tr("sdk.saved", path=", ".join(saved)), 10000)
 
     def _twin(self, node):
@@ -1403,7 +1735,15 @@ class MainWindow(QMainWindow):
 
     def _source_switch(self, node, current):
         twin = self._twin(node)
-        self.v_gl.set_source_choice(current, twin is not None, lambda: self._preview(twin) if twin is not None else None)
+        self.v_gl.set_source_choice(current, twin is not None, lambda: self._switch_source(twin))
+
+    def _switch_source(self, twin):
+        """Compiled <-> SDK scene: the same world, so the cameras stay where they are."""
+        if twin is None:
+            return
+        self._carry_state = self.v_gl.view_state()
+        if not self._reveal(twin.path):          # in the tree: choosing it shows it; else straight away
+            self._preview(twin)
 
     def _decompile_level(self, node=None):
         """Compiled level -> SDK scene in rawdata next to gamedata (or a folder the user picks)."""
@@ -1430,22 +1770,33 @@ class MainWindow(QMainWindow):
         def read(rel):
             n = vfs.find(groot + rel)
             return n.read() if n is not None and not n.is_dir else None
-        dlg = QProgressDialog(tr("dc.running"), None, 0, 6, self)
+        dlg = QProgressDialog(tr("dc.running"), tr("unpack.cancel"), 0, 600, self)
         dlg.setWindowTitle(tr("dc.title"))
         dlg.setWindowModality(Qt.WindowModality.WindowModal)
         dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
         dlg.show()
-        state = {}
+        state = {"t0": time.monotonic()}
+        self._bg_cancel = state                       # closing the window stops the job too
 
         def prog(i, n, what):
+            if state.get("cancel"):
+                raise decompile.Cancelled()
             state["p"] = (i, n, what)
 
+        def cancel():
+            state["cancel"] = True
+            dlg.setLabelText(tr("dc.cancelling"))
+        dlg.canceled.connect(cancel)
+
         def tick():
-            if "p" in state:
+            if "p" in state and not state.get("cancel"):
                 i, n, what = state["p"]
-                dlg.setMaximum(n)
-                dlg.setValue(i)
-                dlg.setLabelText(tr("dc.running") + "\n" + tr("dc.step_" + what))
+                dlg.setMaximum(n * 100)
+                dlg.setValue(int(i * 100))
+                secs = int(time.monotonic() - state["t0"])
+                dlg.setLabelText(tr("dc.running") + "\n" + tr("dc.step_" + what) + f"  ·  {secs // 60}:{secs % 60:02d}")
         timer = QTimer(self)
         timer.timeout.connect(tick)
         timer.start(150)
@@ -1453,6 +1804,10 @@ class MainWindow(QMainWindow):
         def done(r):
             timer.stop()
             dlg.close()
+            self._bg_cancel = None
+            if isinstance(r, decompile.Cancelled):
+                self.statusBar().showMessage(tr("dc.cancelled"), 8000)
+                return
             if isinstance(r, Exception):
                 QMessageBox.warning(self, tr("dc.title"), tr("dc.failed", e=r))
                 return
@@ -1475,6 +1830,7 @@ class MainWindow(QMainWindow):
         """New files on disk (a decompiled scene): the folders up to them listed again."""
         if not self.vfs:
             return
+        self._info_cache.clear()
         path = os.path.normcase(os.path.abspath(path))
 
         def walk(n):
@@ -1536,9 +1892,55 @@ class MainWindow(QMainWindow):
             return
         try:
             rows += self._show_result(node, res)
+            self._cache_put(node, res)
         except Exception as e:  # noqa: BLE001
             self._msg(tr("view.error", e=e))
         self._set_props(rows)
+
+    # ---- the preview cache: a file read once is shown again without reading it, until it changes
+    CACHE_KINDS = ("text", "image", "hex", "audio", "model", "particles", "dds", "unknown")
+    CACHE_BUDGET = 512 << 20
+
+    def _cache_key(self, node):
+        stamp = None
+        disk = getattr(node, "disk", None)
+        if disk:
+            try:
+                st = os.stat(disk)
+                stamp = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                return None
+        return (id(self.vfs), node.path or node.name, node.size, stamp)
+
+    def _cache_get(self, node):
+        key = self._cache_key(node)
+        c = self._info_cache.get("preview")
+        if key is None or not c or key not in c:
+            return None
+        c.move_to_end(key)
+        return c[key][0]
+
+    def _cache_put(self, node, res):
+        if res.get("kind") not in self.CACHE_KINDS and res.get("kind") not in ("archive",):
+            return
+        key = self._cache_key(node)
+        if key is None:
+            return
+        from collections import OrderedDict
+        c = self._info_cache.setdefault("preview", OrderedDict())
+        size = max(1, node.size if node.size > 0 else 0) * (3 if res["kind"] in ("model", "image", "text") else 1)
+        c[key] = (res, size)
+        c.move_to_end(key)
+        while len(c) > 1 and sum(v[1] for v in c.values()) > self.CACHE_BUDGET:
+            c.popitem(last=False)
+
+    def _reread(self):
+        """Cache -> Re-read: what was kept is dropped, the open file is read again."""
+        self._info_cache.clear()
+        self.statusBar().showMessage(tr("menu.reread_done"), 4000)
+        cur, self._cur = self._cur, None
+        if cur is not None and self.vfs:
+            self._preview(cur)
 
     def _show_result(self, node, res):
         rows, kind = [], res["kind"]
@@ -1555,6 +1957,8 @@ class MainWindow(QMainWindow):
             self._sdk_ctx = None
             rows = self._show_level(res)
             self._source_switch(res["node"], "compiled")
+            self._restore_view(res["node"])
+            self._set_place_ctx("compiled", res["node"])
             return rows
         if kind == "sdklevel":
             r = res["r"]
@@ -1567,8 +1971,14 @@ class MainWindow(QMainWindow):
             self._source_switch(res["node"], "sdk")
             if any(I.get("ps_ref") for I in r["instances"]):
                 self.v_gl.set_particles(self._sdk_particle_lib(res["node"]))
+            self.v_gl.set_sky_catalog(self._sky_catalog(res["node"]))
+            self._restore_view(res["node"])
+            self._set_place_ctx("sdk", res["node"])
             rows += [(tr("prop.format"), tr("prop.sdk_level")), (tr("prop.objects"), r["objects"]),
                      (tr("prop.placed"), tr("prop.placed_val", n=len(r["instances"]), m=r["models"]))]
+            mk = r.get("markers") or {}
+            if mk.get("spawn"):
+                rows.append((tr("prop.spawn"), tr("prop.spawn_val", n=mk["spawn"], m=mk.get("spawn_models", 0))))
             if r["missing"]:
                 rows.append((tr("prop.missing"), f"{len(r['missing'])}: " + ", ".join(r["missing"][:5])))
             rows += [(tr("prop.verts"), r["verts"]), (tr("prop.tris"), r["tris"])]
@@ -1622,6 +2032,7 @@ class MainWindow(QMainWindow):
             m = res["m"]
             if res["prep"] is not None and self.v_gl and self.v_gl.ok:
                 self.v_gl.set_prepared(res["prep"], res["res"], "orbit")
+                self._restore_view(node)
             else:
                 self.v_model.show_model(m)
             tex = sorted({x["texture"] for x in m["meshes"] if x["texture"]})
@@ -1784,6 +2195,7 @@ class MainWindow(QMainWindow):
             rows.append((tr("prop.spawn"), sp["error"]))
         elif sp:
             rows.append((tr("prop.spawn"), tr("prop.spawn_val", n=sp["objects"], m=sp["models"])))
+        self.v_gl.set_sky_catalog(r.get("sky") or [])
         ps = r.get("particles")
         if ps and ps.get("error"):
             rows.append((tr("prop.particles"), ps["error"]))

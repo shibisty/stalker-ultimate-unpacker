@@ -1,0 +1,21 @@
+[package]
+name = "suu_native"
+version = "0.1.0"
+edition = "2021"
+description = "Native helpers of S.T.A.L.K.E.R. Ultimate Unpacker: grass placement, particle effects"
+publish = false
+
+[lib]
+name = "suu_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+# abi3: one build serves every Python from 3.9 on; generate-import-lib: no Python libraries needed to link on Windows
+pyo3 = { version = "0.25", features = ["extension-module", "abi3-py39", "generate-import-lib"] }
+numpy = "0.25"
+rayon = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4

@@ -118,6 +118,14 @@ def build(details, cform, budget=TRI_BUDGET, seed=0x12071980):
     y_lo = (a & 0xFFF).astype(np.float32) * 0.2 - 200
     y_hi = y_lo + ((a >> 12) & 0xFF).astype(np.float32) * 0.1
     rng = np.random.default_rng(seed)
+    tri_of = np.array([len(m["idx"]) // 3 for m in models])
+    from .fast import native
+    if native is not None:          # the Rust version of the placement (native_rs/src/grass.rs): same rules
+        obj, px, py, pz, candidates, keep = native.grass_place(
+            np.ascontiguousarray(sl, np.uint32), int(offs_x), int(offs_z), int(size_x), int(size_z),
+            np.ascontiguousarray(tri_of, np.uint32), np.ascontiguousarray(V, np.float32),
+            np.ascontiguousarray(T, np.uint32), float(budget), int(seed))
+        return _meshes(models, obj, px, py, pz, rng, nobj, candidates, keep)
     dither = _dither()
     dsize = int(np.ceil(SLOT / DENSITY))
     g = np.arange(dsize + 1)
@@ -231,7 +239,11 @@ def build(details, cform, budget=TRI_BUDGET, seed=0x12071980):
     m = py >= y_lo[pcell] - 0.01
     obj, px, py, pz = obj[m], px[m], py[m], pz[m]
 
-    # ---- instances -> one mesh per model
+    return _meshes(models, obj, px, py, pz, rng, nobj, candidates, keep)
+
+
+def _meshes(models, obj, px, py, pz, rng, nobj, candidates, keep):
+    """Placed details -> one mesh per model (random scale and yaw)."""
     meshes = []
     for oi, mdl in enumerate(models):
         sel = np.nonzero(obj == oi)[0]

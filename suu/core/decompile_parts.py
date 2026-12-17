@@ -110,7 +110,7 @@ def glows(level_data, shaders, g):
 
 def sectors_portals(level_data, sector_objects, g):
     """chunk 8: sectors {1: u16 portals, 2: u32 root visual}; chunk 4: portals {u16 front, u16 back, Fvector[6],
-    u32 count}. sector_objects: sector index -> name of its decompiled object."""
+    u32 count}. sector_objects: sector index -> [(scene object, mesh)] that make it (or one object name)."""
     from .level import chunk_list
     top = ogf_chunks(level_data)
     S = sdk.part_ltx(g)
@@ -129,9 +129,13 @@ def sectors_portals(level_data, sector_objects, g):
         r, gg, bb = (int(x) for x in rng.integers(60, 230, 3))
         S.w(sect, "sector_color", f"{r},{gg},{bb},255")
         S.w(sect, "default", "off")
-        S.w(sect, "items_count", 1)
-        S.w(sect, "item_object_name_0000", sector_objects[si])
-        S.w(sect, "item_mesh_name_0000", "sector")
+        items = sector_objects[si]
+        if isinstance(items, str):             # one object per sector (its mesh "sector")
+            items = [(items, "sector")]
+        S.w(sect, "items_count", len(items))
+        for k, (obj, mesh) in enumerate(items):
+            S.w(sect, f"item_object_name_{k:04d}", obj)
+            S.w(sect, f"item_mesh_name_{k:04d}", mesh)
         S.w(sect, "change_map_to_idx", 255)
         n += 1
     S.w("main", "objects_count", n)

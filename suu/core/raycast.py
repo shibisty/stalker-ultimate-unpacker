@@ -1,5 +1,5 @@
-"""Rays against a triangle mesh (the level's collision): native/geo.c through ctypes, or numpy when the native
-library is not built (the same columns of a 2D grid; each batch of rays tests the triangles of the columns under
+"""Rays against a triangle mesh (the level's collision): the Rust module (native_rs/src/geo.rs), else native/geo.c
+through ctypes, or numpy when neither is built (the same columns of a 2D grid; each batch of rays tests the triangles of the columns under
 its bounding box - fine for the short rays of AI nodes and covers, slow for long sun rays over a whole level)."""
 import ctypes
 import os
@@ -33,7 +33,15 @@ def _load():
 
 
 _lib = _load()
-BACKEND = "native" if _lib else "python"
+
+
+def _rust():
+    from .fast import native
+    return native if native is not None and hasattr(native, "Geo") else None
+
+
+_rs = _rust()
+BACKEND = "native" if (_lib or _rs) else "python"
 
 
 class Mesh:
@@ -53,6 +61,10 @@ class Mesh:
         self.lo, self.hi = lo, hi
         self._h = None
         self._csr = None
+        self._g = None
+        if _rs is not None:              # the Rust module (native_rs/src/geo.rs): rays in parallel
+            self._g = _rs.Geo(self.v, self.t, self.x0, self.z0, self.cell, self.nx, self.nz)
+            return
         if _lib is not None:
             self._h = _lib.geo_create(self.v.ctypes.data, self.t.ctypes.data, len(self.t), self.x0, self.z0, self.cell,
                                       self.nx, self.nz)
@@ -83,6 +95,8 @@ class Mesh:
 
     def box(self, lo, hi):
         """Triangle ids under the x-z box."""
+        if self._g is not None:
+            return self._g.box(float(lo[0]), float(lo[2]), float(hi[0]), float(hi[2]))
         if self._h:
             nmax = 1 << 16
             seen = np.zeros(len(self.t), np.uint8)
@@ -103,6 +117,11 @@ class Mesh:
         n = len(o)
         out_t = np.full(n, -1.0, np.float32)
         out_id = np.full(n, -1, np.int32)
+        # rays in the order of the columns they start in: a batch then covers a small patch, not the whole level
+        col = (np.clip(((o[:, 2] - self.z0) // self.cell).astype(np.int64), 0, self.nz - 1) * self.nx
+               + np.clip(((o[:, 0] - self.x0) // self.cell).astype(np.int64), 0, self.nx - 1))
+        order = np.argsort(col, kind="stable")
+        o, d, tmax = o[order], d[order], tmax[order]
         CH = 256
         for s in range(0, n, CH):
             oo, dd, tm = o[s:s + CH].astype(np.float64), d[s:s + CH].astype(np.float64), tmax[s:s + CH].astype(np.float64)
@@ -134,13 +153,17 @@ class Mesh:
             hit = bid >= 0
             out_t[s:s + CH][hit] = best[hit]
             out_id[s:s + CH][hit] = bid[hit]
-        return out_t, out_id
+        res_t, res_id = np.empty_like(out_t), np.empty_like(out_id)
+        res_t[order], res_id[order] = out_t, out_id
+        return res_t, res_id
 
     def cast(self, origins, dirs, tmax, mode=0, threads=None):
         """-> (t, triangle id): t = -1 where nothing is hit within tmax (in units of |dir|)."""
         o = np.ascontiguousarray(origins, np.float32).reshape(-1, 3)
         d = np.ascontiguousarray(dirs, np.float32).reshape(-1, 3)
         tm = np.ascontiguousarray(np.broadcast_to(np.asarray(tmax, np.float32), (len(o),)))
+        if self._g is not None:
+            return self._g.cast(o, d, tm, int(mode))
         if not self._h:
             return self._cast_py(o, d, tm, mode)
         out_t = np.empty(len(o), np.float32)

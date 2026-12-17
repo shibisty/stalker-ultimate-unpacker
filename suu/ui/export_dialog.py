@@ -15,7 +15,7 @@ def gamedata_root(path):
 
 
 class ExportDialog(QDialog):
-    def __init__(self, parent, vfs, ctx, instances, edited, edit=None):
+    def __init__(self, parent, vfs, ctx, instances, edited, edit=None, placer=None, note=""):
         super().__init__(parent)
         self.edit = edit                     # LevelEdit: recomputed files (collision, AI grid, graph)
         self.setWindowTitle(tr("exp.title"))
@@ -27,9 +27,12 @@ class ExportDialog(QDialog):
         self.rel_spawn = self.rel_level + ".spawn"
         self.rel_all = "spawns/all.spawn"
         props = sorted(k for k in edited if instances[k]["kind"] == "prop")
-        objs = sorted(k for k in edited if instances[k]["kind"] == "spawn")
+        objs = sorted(k for k in edited if instances[k]["kind"] == "spawn" and not instances[k].get("placed"))
+        self.placer = placer
+        self.placed = [I for I in (placer._placed_list() if placer is not None else [])
+                       if I["placed"]["payload"].startswith("spawn")]
         self.props, self.objs = props, objs
-        self.files = ([self.rel_level] if props else []) + ([self.rel_spawn, self.rel_all] if objs else [])
+        self.files = ([self.rel_level] if props else []) + ([self.rel_spawn, self.rel_all] if objs or self.placed else [])
         for rel in sorted(edit.out) if edit is not None else ():
             if rel not in self.files:
                 self.files.append(rel)
@@ -41,7 +44,8 @@ class ExportDialog(QDialog):
                 disk_root = d[:-len(self.rel_level)].rstrip("/")
 
         g = QGridLayout(self)
-        g.addWidget(QLabel(tr("exp.what", p=len(props), o=len(objs))), 0, 0, 1, 3)
+        g.addWidget(QLabel((note + "\n" if note else "") + tr("exp.what", p=len(props), o=len(objs)) +
+                           (("\n" + tr("exp.placed", n=len(self.placed))) if self.placed else "")), 0, 0, 1, 3)
         g.addWidget(QLabel(tr("exp.source")), 1, 0)
         self.src = QComboBox()
         self.src.addItem(tr("exp.src_loaded"), "")
@@ -162,7 +166,43 @@ class ExportDialog(QDialog):
             data = self._read(self.rel_all)
             if data is not None:
                 out[self.rel_all] = spawn.export(data, self._match(spawn.all_spawn(data), moves))
+        if self.placed and self.placer is not None:
+            self._add_placed(out)
         return out
+
+    def _add_placed(self, out):
+        """Objects from the spawner: new ones appended to all.spawn and level.spawn; ones an earlier export already
+        wrote (same name in the file) are moved there instead."""
+        from ..core import spawner
+        from .glview import decompose
+        all_data = out.get(self.rel_all) or self._read(self.rel_all)
+        if all_data is None:
+            raise level_export.ExportError(self.rel_all + ": " + tr("exp.missing"))
+        lvl = out.get(self.rel_spawn) or self._read(self.rel_spawn) or b""
+        moves_all, moves_lvl = [], []
+        in_all = {o["name"]: o for o in spawn.all_spawn(all_data)}
+        in_lvl = {o["name"]: o for o in spawn.level_spawn(lvl)} if lvl else {}
+        for I in self.placed:
+            pos, hpb, _s = decompose(I["matrix"])
+            p, a = tuple(map(float, pos)), (float(hpb[1]), float(hpb[0]), float(hpb[2]))
+            name = I["placed"]["name"]
+            if name in in_all:
+                moves_all.append((in_all[name], p, a))
+            if name in in_lvl:
+                moves_lvl.append((in_lvl[name], p, a))
+        if moves_all:
+            all_data = spawn.export(all_data, moves_all)
+        if moves_lvl:
+            lvl = spawn.export(lvl, moves_lvl)
+        level_dir = self.rel_level.rsplit("/", 1)[0] + "/"
+        r = self.placer.placed_spawn_packets(self._read, all_data, level_dir)
+        if r is not None:
+            all_data, packets = r
+            have = set(in_lvl)
+            lvl = spawner.append_level_spawn(lvl, [pk for pk in packets
+                                                   if spawn.packet(pk, 0, len(pk))["name"] not in have])
+        out[self.rel_all] = all_data
+        out[self.rel_spawn] = lvl
 
     @staticmethod
     def _match(objs, moves):

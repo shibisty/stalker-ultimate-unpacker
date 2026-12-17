@@ -108,7 +108,7 @@ class ParticleGL(QOpenGLWidget):
         elif item["kind"] == "group":
             self.run = S.Group(item, lib)
         else:
-            self.run = S.Effect(item)
+            self.run = S.make_effect(item)
         self._dead_since = None
         self._last = time.monotonic()
         self.update()
@@ -119,7 +119,7 @@ class ParticleGL(QOpenGLWidget):
         if isinstance(self.run, S.Group):
             self.run.reset()
         else:
-            self.run = S.Effect(self.run.pe)
+            self.run = S.make_effect(self.run.pe)
         self._dead_since = None
 
     def _effects(self):
@@ -139,7 +139,7 @@ class ParticleGL(QOpenGLWidget):
             self._dead_since = self._dead_since or now
             if self.loop and now - self._dead_since > 0.6:
                 self.restart()
-        elif isinstance(self.run, S.Effect) and self.loop and not self.run.emitting and self.run.n == 0:
+        elif not isinstance(self.run, S.Group) and self.loop and not self.run.emitting and self.run.n == 0:
             self.restart()
         if self.countChanged:
             self.countChanged(sum(fx.n for fx, _ in self._effects()))
@@ -182,7 +182,7 @@ class ParticleGL(QOpenGLWidget):
         self.update()
 
     def frame_all(self):
-        pts = [fx.pos[:fx.n] for fx, _ in self._effects() if fx.n]
+        pts = [fx.positions() for fx, _ in self._effects() if fx.n]
         if not pts:
             return
         p = np.concatenate(pts)
@@ -258,25 +258,22 @@ class ParticleGL(QOpenGLWidget):
         f.glEnable(GL_BLEND)
         f.glDepthMask(False)
         for fx, pe in self._effects():
-            q = fx.sprites(right, up, fwd)
-            if q is None:
+            if not fx.n:
                 continue
-            pos, uv, col = q
             bl = blend_of(pe["shader"])
-            if bl is None:                     # distortion: shown faintly
+            faint = bl is None
+            if faint:                          # distortion: shown faintly
                 bl = (GL_SRC_ALPHA, GL_ONE, False)
-                col = col * np.float32([1, 1, 1, 0.15])
             src, dst, premul = bl
-            n = len(pos) // 4
             t = self._texture(pe["texture"]) if pe["flags"] & S.D_SPRITE else None
+            tri = fx.triangles(right, up, fwd, None, eye if dst == GL_ONE_MINUS_SRC_ALPHA else None, t is None)
+            if not len(tri):
+                continue
+            if faint:
+                tri = tri.copy()
+                tri[:, 8] *= 0.15
             if t is None:                      # no texture: a soft spot over the whole quad
                 t = self.spot
-                uv = np.tile(np.float32([[0, 1], [0, 0], [1, 1], [1, 0]]), (n, 1))
-            quad = np.concatenate([pos, uv, col], 1).reshape(n, 4, 9)
-            if dst == GL_ONE_MINUS_SRC_ALPHA:  # back to front
-                depth = (pos.reshape(n, 4, 3).mean(1) - eye) @ fwd
-                quad = quad[np.argsort(-depth)]
-            tri = quad[:, [0, 1, 2, 2, 1, 3]].reshape(-1, 9).astype(np.float32)
             t.bind(0)
             p.setUniformValue("u_use_tex", 1.0)
             p.setUniformValue("u_premul", 1.0 if premul else 0.0)

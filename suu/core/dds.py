@@ -151,3 +151,30 @@ def decode(data):
     else:
         raise DdsError(f"unsupported DDS format: {fmt}")
     return w, h, np.ascontiguousarray(img).tobytes(), i
+
+
+def _level_size(i, w, h):
+    fmt = i["format"]
+    if fmt in ("DXT1", "ATI1", "BC4U"):
+        return max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * 8
+    if fmt in ("DXT2", "DXT3", "DXT4", "DXT5", "ATI2", "BC5U", "BC7"):
+        return max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * 16
+    bpp = 4 if i["pf_flags"] & 4 else max(1, i["bits"] // 8)
+    return w * h * bpp
+
+
+def decode_cube(data):
+    """A cube map -> (size, [RGBA bytes of the faces +X, -X, +Y, -Y, +Z, -Z]); each face is stored with its mips."""
+    i = info(data)
+    if not i["cube"]:
+        raise DdsError("not a cube map")
+    w, h, off = i["width"], i["height"], i["offset"]
+    face = 0
+    for m in range(i["mips"]):
+        face += _level_size(i, max(1, w >> m), max(1, h >> m))
+    out = []
+    for k in range(6):
+        part = data[:off] + data[off + k * face: off + (k + 1) * face]
+        _w, _h, px, _i = decode(part)
+        out.append(px)
+    return w, out

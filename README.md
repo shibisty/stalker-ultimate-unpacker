@@ -120,6 +120,33 @@ light themes, several languages. The formats are ported from the `@gmvjs/xray-v1
   (the CS actor's script state is not known). Spawn objects show as boxes in their own group of the scene list. xrLC
   (building the level from the scene) is the next stage. The parts were not yet opened in SDK 0.7 / the IX-Ray SDK
   itself.
+- **Window like X-Ray SDK (sdk-python).** A menu bar (File, Windows, Languages, Themes, Cache, Docs); the Files,
+  Scene, Properties and Log panels are docks in three zones (left, right, bottom) with adjustable width and height,
+  tabs drag between zones or float, and the layout is kept in `unpacker.ini` (Windows → Reset layout). What is open
+  (game, folder, file) is in the window title and the centre is all viewport; 2–4 views split by borders you drag,
+  kept in the save. File search runs in the background; a file read once shows again at once until it changes
+  (F5 / Cache → Re-read files drops that). Keys and mouse are in Docs → Controls (`docs/CONTROLS*.md`). The dark
+  theme uses the SDK's colours.
+- **Spawner and static objects.** The Spawner panel places what the game can spawn (weapons, items, anomalies,
+  physics objects by model; sections of the game's configs), copying an object of the same section from `all.spawn`
+  with its own name and place, no story id and no logic. A compiled level's export appends them to `all.spawn` and
+  `level.spawn` with the AI node, graph point and distance under them; an SDK scene's save appends them to
+  `spawn.part`. The Static objects panel places `rawdata/objects` into an SDK scene (`scene_object.part`). Placed
+  objects are kept in the game's save until exported / saved. SDK scenes draw spawn objects with their models, like
+  compiled levels. CoP's monsters and stalkers are not in its `all.spawn` (squads make them), so it has none to copy.
+- **To the game.** From an SDK scene: moved static objects (vertices in `level.geom`/`level.geomx`, no xrLC - the
+  light stays from the old place), props, spawn objects and placed spawn go straight into the compiled level, with
+  collision and the AI grid.
+- **Profile and saves.** Settings (language, theme, window, recent sources, folders, cache) live in `unpacker.ini`
+  next to the program (when it can be written; else in the user's settings folder; `SUU_PROFILE` points elsewhere);
+  the first start takes over the old registry settings. Every opened source - a game folder, an archive, a model
+  file - gets `saves/<name>-<hash>.usave`: the file that was open and, per level, SDK scene and model, the cameras
+  of all windows, how many windows, the zoom of the flat views, the flight speed, the sky and the view switches.
+  Opening the same source again brings the file and its view back; switching compiled / SDK scene keeps the cameras.
+- **Skies** in the level view ("Sky ▾", over a compiled level or an SDK scene): every weather of the game with its
+  hours (CoP `configs/environment/weathers` and `weather_effects`; SoC, CS and the builds `environment.ltx` with its
+  `[weathers]`), each hour with its cube map, colour and turn, and every cube map of `textures/sky`. The choice stays
+  when another level of the game is opened.
 - **Particles.** `particles.xr` opens as a library: effects and groups in their folders with a search, the chosen
   one played in a small 3D view (play / pause, restart, loop, frame, grid; drag to turn, right drag to pan, wheel to
   zoom) and its settings as text (sprite, frames, time limit, every action with its domains; group items link to
@@ -137,9 +164,9 @@ light themes, several languages. The formats are ported from the `@gmvjs/xray-v1
   section, SDK scene objects by their model, each with an icon of its kind (tree, prop, anomaly, restrictor, graph
   point, smart terrain / cover, ladder, light, character, weapon, item, sector, collision); a search over names,
   models and textures (Enter selects the next match and flies to it); **Follow** keeps the list scrolled to the
-  object the active view looks at. Under the search a row of icon buttons, one per kind of object on the level (also a
-  **Types ▾** list with titles and counts, and "show / hide all types"), hides or shows every object of that kind at
-  once. A row selects the object in the view and the view's selection
+  object the active view looks at. Under the search a row of icon buttons, one per kind of object on the level, leaves that
+  kind out of the list (the map keeps showing it); under them a full-width **On the map ▾** list (check box, icon,
+  title, count; "show / hide all types") shows or hides every object of a kind on the map. A row selects the object in the view and the view's selection
   is found in the list; a double click flies the camera to it; check boxes hide objects or whole groups ("show only
   this", "show everything" in the context menu); changed objects are marked with ●. The transform panel (position,
   rotation, scale, reset, undo) sits under the list.
@@ -249,6 +276,17 @@ The LZHUF of the early builds (`.xrp` files, compressed chunks) runs in C when `
 slower.
 
 ## Building
+
+### Rust module
+
+The heaviest loops (grass placement, particles) are written in Rust in `native_rs/` and built into
+`suu/core/native/suu_native.pyd`. It needs Rust (https://rustup.rs; on Windows also the Visual Studio Build Tools
+with C++). `run.bat` builds the module on the first start, `build_rust.bat` rebuilds it after changes, and the
+package build scripts call `scripts/build_rust.py` too. Without the module the program runs its Python versions, only
+slower (grass of a large level: 9.8 s instead of 0.5 s). How the crate is laid out and how to add a function:
+`docs/RUST.md` (Russian).
+
+### Packages
 
 The built program does not need Python. The build uses PyInstaller with one shared file,
 `packaging/stalker-unpacker.spec`; the scripts create the `.venv-build` environment and install
@@ -427,8 +465,20 @@ Testing was done on real game files. Read sample: about every 40th file of each 
     suu/core/decompile.py   compiled level -> SDK scene in rawdata
     suu/core/decompile_parts.py  lights, glows, sectors, portals, ways, spawn, AI map, details -> .part
     suu/core/spawn_schema.py     field layouts of spawn packets per class (+ script fields) -> typed LTX keys
+    suu/core/workspace.py        the unpacker.ini profile and the saves of opened sources (.usave)
+    suu/core/game_config.py      the game's configs (system.ltx with #include and parents), string tables
+    suu/core/spawner.py          spawner: catalog from all.spawn, new packets, all.spawn / level.spawn / spawn.part
+    suu/ui/placing.py            placing objects on a level, their save, writing them
+    suu/ui/place_panels.py       the Spawner and Static objects panels
+    suu/core/static_export.py    moved static objects of an SDK scene into the compiled level (vertices, bounds)
+    suu/ui/game_export.py        To the game: the SDK scene compared with its compiled level
+    suu/ui/zones.py              window zones: docks left, right and bottom, the layout saved
+    suu/ui/docs_window.py        the docs window (docs/CONTROLS*.md, README, docs/*.md)
+    suu/core/sky.py              the game's weathers and sky cube maps
     suu/core/particles.py        particles.xr (effects, groups, action lists), level.ps_static
     suu/core/particles_sim.py    particle effects and groups run the engine's way -> sprites
+    suu/core/fast.py             loads the Rust module suu_native (or None)
+    native_rs/                   the Rust crate suu_native: grass (grass.rs), particles (particles.rs)
     suu/ui/particles_view.py     the particle library browser with a live preview
     suu/core/sdk_scene.py   SDK scene -> meshes and objects for the view; saving moved objects
     suu/core/xform.py       X-Ray rotations (HPB) and placement matrices

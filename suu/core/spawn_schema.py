@@ -110,6 +110,7 @@ class R:
 
 # ---- base parts
 def visual(r):
+    r.extra.setdefault("visual_at", r.p)        # where the model name is (the spawner puts another one there)
     r.sz()
     if r.v > 103:
         r.u8()
@@ -164,10 +165,13 @@ def alife_object(r):
     if v > 49:
         r.u32()
     if v > 57:
+        r.extra["ini_at"] = r.p                 # custom data (logic): the spawner clears it in a copy
         r.sz()
     if v > 61:
+        r.extra["story_at"] = r.p               # story id: unique in the game, a copy gets none
         r.u32()
     if v > 111:
+        r.extra["spawn_story_at"] = r.p
         r.u32()
 
 

@@ -338,6 +338,130 @@ class Effect:
         return pos.astype(np.float32), uv.astype(np.float32), col.astype(np.float32)
 
 
+    def triangles(self, right, up, fwd, matrix=None, eye=None, whole=False):
+        """The sprite triangles ready to draw: float32 (6 x sprites, 9) = position, uv, colour. matrix (4x4, rows =
+        axes + position) places the effect; eye sorts back to front; whole maps the whole texture on every sprite."""
+        R = None
+        wfwd = np.asarray(fwd, np.float64)
+        if matrix is not None:
+            M = np.asarray(matrix, np.float64).reshape(4, 4)
+            R, t = M[:3, :3], M[3, :3]
+            Rn = R / np.maximum(np.linalg.norm(R, axis=1), 1e-9)[:, None]
+            right, up, fwd = (np.asarray(v, np.float64) @ Rn.T for v in (right, up, fwd))
+        q = self.sprites(right, up, fwd)
+        if q is None:
+            return np.zeros((0, 9), np.float32)
+        pos, uv, col = q
+        n = len(pos) // 4
+        if R is not None:
+            pos = (pos @ R + t).astype(np.float32)
+        if whole:
+            uv = np.tile(np.float32([[0, 1], [0, 0], [1, 1], [1, 0]]), (n, 1))
+        quad = np.concatenate([pos, uv, col], 1).reshape(n, 4, 9)
+        if eye is not None:
+            depth = (pos.reshape(n, 4, 3).mean(1) - np.asarray(eye)) @ wfwd
+            quad = quad[np.argsort(-depth)]
+        return np.ascontiguousarray(quad[:, [0, 1, 2, 2, 1, 3]].reshape(-1, 9), np.float32)
+
+    def positions(self):
+        return self.pos[:self.n].astype(np.float32)
+
+
+# ---- the Rust twin (native_rs/src/particles.rs): the same effect, packed for it
+def _dom(d):
+    return [float(d["type"]), *d["p1"], *d["p2"], *d["u"], *d["v"], d["r1"], d["r2"]]
+
+
+def pack(a):
+    """An action dict -> the flat parameters Action::read takes (see particles.rs)."""
+    n, z = a["name"], [0.0] * 15
+    if n == "Source":
+        return (_dom(a["position"]) + _dom(a["velocity"]) + _dom(a["rot"]) + (_dom(a["rot_vel"]) if "rot_vel" in a else z)
+                + _dom(a["size"]) + _dom(a["color"]) + [float(a.get("align_rot_vel", True)), float(a.get("random_alpha", False)),
+                a["alpha"], a.get("alpha2", a["alpha"]), a["rate"], a["age"], a["age_sigma"], *a["parent_vel"]])
+    if n == "Gravity":
+        return list(a["direction"])
+    if n == "KillOld":
+        return [a["age_limit"], float(a["kill_less_than"])]
+    if n == "TargetColor":
+        return [*a["color"], a["alpha"], a["scale"], a["time_from"], a["time_to"]]
+    if n == "TargetSize":
+        return [*a["size"], *a["scale"]]
+    if n in ("TargetRotate", "TargetRotateD"):
+        return [*a["rot"], a["scale"]]
+    if n in ("TargetVelocity", "TargetVelocityD"):
+        return [*a["velocity"], a["scale"]]
+    if n in ("RandomVelocity", "RandomAccel", "RandomDisplace"):
+        return _dom(a[{"RandomVelocity": "gen_vel", "RandomAccel": "gen_acc", "RandomDisplace": "gen_disp"}[n]])
+    if n == "Damping":
+        return [*a["damping"], a["vlow_sqr"], a["vhigh_sqr"]]
+    if n == "SpeedLimit":
+        return [a["min_speed"], a["max_speed"]]
+    if n in ("OrbitPoint", "Scatter"):
+        return [*a["center"], a["magnitude"], a["epsilon"], a["max_radius"]]
+    if n == "Jet":
+        return [*a["center"], *_dom(a["acc"]), a["magnitude"], a["epsilon"], a["max_radius"]]
+    if n == "Vortex":
+        return [*a["center"], *a["axis"], a["magnitude"], a["epsilon"], a["max_radius"]]
+    if n == "Explosion":
+        return [*a["center"], a["velocity"], a["magnitude"], a["stdev"], a["age"], a["epsilon"]]
+    if n == "Turbulence":
+        return [a["frequency"], float(a["octaves"]), a["magnitude"], a["epsilon"], *a["offset"]]
+    if n in ("Sink", "SinkVelocity"):
+        return [float(a["kill_inside"])] + _dom(a["position" if n == "Sink" else "velocity"])
+    if n == "Bounce":
+        return _dom(a["position"]) + [a["one_minus_friction"], a["resilience"], a["cutoff_sqr"]]
+    return []
+
+
+class NativeEffect:
+    """Effect in Rust, with the Python Effect's face (n, emitting, pe, stop, alive, advance, step, triangles)."""
+
+    def __init__(self, pe, seed=1):
+        from .fast import native
+        self.pe = pe
+        fr = pe.get("frame")
+        frame = (int(fr["count"]), int(fr["dim_x"]), float(fr["speed"]), *map(float, fr["tex_size"])) if fr else None
+        vs = pe.get("velocity_scale")
+        acts = [(a["id"], a["flags"], [float(x) for x in pack(a)]) for a in pe["actions"]]
+        self.e = native.Effect(int(pe["flags"]), int(pe.get("max_particles") or 0), float(pe.get("time_limit") or 0.0),
+                               frame, (float(vs[0]), float(vs[1])) if vs else None, acts, int(seed))
+
+    n = property(lambda self: self.e.n)
+    emitting = property(lambda self: self.e.emitting)
+
+    def stop(self):
+        self.e.stop()
+
+    def alive(self):
+        return self.e.alive()
+
+    def advance(self, seconds):
+        self.e.advance(float(seconds))
+
+    def step(self, dt=STEP):
+        self.e.step()
+
+    def positions(self):
+        return self.e.positions()
+
+    def triangles(self, right, up, fwd, matrix=None, eye=None, whole=False):
+        m = None if matrix is None else [float(x) for x in np.asarray(matrix, np.float64).reshape(-1)]
+        f3 = lambda v: [float(x) for x in v]  # noqa: E731
+        return self.e.triangles(f3(right), f3(up), f3(fwd), m, None if eye is None else f3(eye), bool(whole))
+
+
+def make_effect(pe, seed=1):
+    """The Rust effect when the module is built, else the Python one."""
+    from .fast import native
+    if native is not None:
+        try:
+            return NativeEffect(pe, seed)
+        except Exception:  # noqa: BLE001 - an older build of the module: the Python effect
+            pass
+    return Effect(pe, seed)
+
+
 class Group:
     """A particle group: its effects start at time0 and stop at time1 (when set), the group ends after its time
     limit once every effect has no particles left."""
@@ -359,7 +483,7 @@ class Group:
         self.time += seconds
         for k, (e, pe, seed) in enumerate(self.items):
             if self.live[k] is None and self.time >= e["time0"]:
-                self.live[k] = Effect(pe, seed)
+                self.live[k] = make_effect(pe, seed)
             fx = self.live[k]
             if fx is None:
                 continue

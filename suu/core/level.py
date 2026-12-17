@@ -230,7 +230,7 @@ def parse(level, geom, keep_visuals=False):
         gr["n"] += vb_cnt
         shown += 1
         if keep_visuals and inst is None:     # the decompiler needs the static geometry visual by visual
-            visuals_geo.append({"visual": vi, "shader": shader, "pos": pos, "nor": nor, "uv": uv,
+            visuals_geo.append({"visual": vi, "shader": shader, "pos": pos, "nor": nor, "uv": uv, "vb": vb, "vb_off": vb_off,
                                 "idx": ibs[ib][ib_off:ib_off + ib_cnt].reshape(-1, 3), "lit": light, "sun": sun})
     meshes = []
     mesh_of = {}

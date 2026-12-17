@@ -11,6 +11,7 @@ What the compiled level does not keep is guessed: the game material of a surface
 the xrLC shader from the shader library by what the surface does (lightmap or vertex light, collides or not).
 Lightmaps and vertex light are not decompiled: xrLC computes them again."""
 import os
+import re
 import struct
 
 import numpy as np
@@ -68,6 +69,30 @@ def _pick_xrlc(lib, collision, vertex, rendering=True):
     return "default" if rendering else "def_shaders\\def_kolizion"
 
 
+class Cancelled(Exception):
+    pass
+
+
+def _materials_many(mesh_cf, cf_faces, groups, tick=None, chunk=200_000):
+    """_materials for many triangle sets in a few big casts (one call per set cost 20 000 calls on a big level);
+    tick(share done) between chunks. -> [(material, hit mask)] per set."""
+    if not groups:
+        return []
+    allt = np.concatenate(groups)
+    mat = np.full(len(allt), -1, np.int64)
+    for s in range(0, len(allt), chunk):
+        m, _h = _materials(mesh_cf, cf_faces, allt[s:s + chunk])
+        mat[s:s + chunk] = m
+        if tick:
+            tick(min(1.0, (s + chunk) / len(allt)))
+    out, k = [], 0
+    for g in groups:
+        mm = mat[k:k + len(g)]
+        out.append((mm, mm >= 0))
+        k += len(g)
+    return out
+
+
 def _materials(mesh_cf, cf_faces, tris):
     """Collision face under each render triangle (along its normal, a few centimetres) -> (material, hit mask)."""
     a, b, c = tris[:, 0], tris[:, 1], tris[:, 2]
@@ -84,12 +109,88 @@ def _materials(mesh_cf, cf_faces, tris):
     return mat, mat >= 0
 
 
+def _components(n, a, b):
+    """Connected components of n nodes joined by the edges (a, b): hooking and pointer jumping on numpy arrays
+    (a few rounds even for a terrain of a million vertices). -> label per node (the smallest node of its component)."""
+    lab = np.arange(n, dtype=np.int64)
+    a, b = np.asarray(a, np.int64), np.asarray(b, np.int64)
+    while True:
+        la, lb = lab[a], lab[b]
+        diff = la != lb
+        if not diff.any():
+            break
+        lo, hi = np.minimum(la[diff], lb[diff]), np.maximum(la[diff], lb[diff])
+        np.minimum.at(lab, hi, lo)
+        while True:
+            nxt = lab[lab]
+            if np.array_equal(nxt, lab):
+                break
+            lab = nxt
+    return lab
+
+
+def split_objects(P, F, weld=0.002, small=40.0, touch=0.02):
+    """Triangles (F into P) -> object number per triangle. Pieces joined by shared vertices (welded within `weld`)
+    are one object; pieces under `small` metres whose boxes overlap (by `touch`) join too; bigger ones stay apart."""
+    q = np.floor(P / weld).astype(np.int64)
+    _u, vid = np.unique(q, axis=0, return_inverse=True)
+    vid = vid.reshape(-1)
+    tv = vid[F]                                         # welded vertex ids per corner
+    nv = int(vid.max()) + 1 if len(vid) else 0
+    lab = _components(nv, np.concatenate([tv[:, 0], tv[:, 1]]), np.concatenate([tv[:, 1], tv[:, 2]]))
+    piece = lab[tv[:, 0]]
+    _pu, piece = np.unique(piece, return_inverse=True)
+    npiece = int(piece.max()) + 1 if len(piece) else 0
+    corners = P[F]                                     # (m, 3, 3)
+    lo = np.full((npiece, 3), np.inf)
+    hi = np.full((npiece, 3), -np.inf)
+    np.minimum.at(lo, piece, corners.min(1))
+    np.maximum.at(hi, piece, corners.max(1))
+    size = (hi - lo).max(1)
+    sm = np.nonzero(size < small)[0]
+    # small pieces whose boxes overlap: every piece is listed in the 2 m columns (x-z) its box covers; pieces sharing
+    # a column are candidate pairs, kept when their boxes overlap in 3D
+    pa = pb = np.zeros(0, np.int64)
+    if len(sm) > 1:
+        cell = 2.0
+        c0 = np.floor((lo[sm][:, [0, 2]] - touch) / cell).astype(np.int64)
+        c1 = np.floor((hi[sm][:, [0, 2]] + touch) / cell).astype(np.int64)
+        nx, nz = c1[:, 0] - c0[:, 0] + 1, c1[:, 1] - c0[:, 1] + 1
+        cnt = nx * nz
+        who = np.repeat(np.arange(len(sm)), cnt)
+        k = np.arange(len(who)) - np.repeat(np.cumsum(cnt) - cnt, cnt)
+        cx = c0[who, 0] + k % nx[who]
+        cz = c0[who, 1] + k // nx[who]
+        key = cx * 1_000_003 + cz
+        o = np.argsort(key, kind="stable")
+        key, who = key[o], who[o]
+        A, B = [], []
+        d = 1
+        while d < len(key):
+            same = key[d:] == key[:-d]
+            if not same.any():
+                break
+            A.append(who[:-d][same])
+            B.append(who[d:][same])
+            d += 1
+        if A:
+            a, b = np.concatenate(A), np.concatenate(B)
+            pair = np.unique(np.minimum(a, b) * len(sm) + np.maximum(a, b))
+            a, b = sm[pair // len(sm)], sm[pair % len(sm)]
+            ov = np.all(lo[a] <= hi[b] + touch, axis=1) & np.all(lo[b] <= hi[a] + touch, axis=1)
+            pa, pb = a[ov], b[ov]
+    grp = _components(npiece, pa, pb) if len(pa) else np.arange(npiece)
+    _gu, grp = np.unique(grp, return_inverse=True)
+    return grp[piece]
+
+
 def decompile(read, level_dir, out_root, progress=None):
     """read(path from the gamedata root) -> bytes or None; level_dir: 'levels/<name>/'; out_root: the rawdata folder.
     -> report dict."""
-    def step(i, n, what):
+    def step(i, n, what, frac=0.0):
+        """Progress: stage i of n, frac of it done. The callback may raise Cancelled to stop."""
         if progress:
-            progress(i, n, what)
+            progress(i + frac, n, what)
     name = level_dir.rstrip("/").split("/")[-1]
     lv = read(level_dir + "level")
     geom = read(level_dir + "level.geom")
@@ -115,61 +216,105 @@ def decompile(read, level_dir, out_root, progress=None):
     obj_dir = os.path.join(out_root, "objects", "levels", name)
     os.makedirs(os.path.join(obj_dir, "mu"), exist_ok=True)
     ref_prefix = f"levels\\{name}\\"
-    sector_names = {}
-    report = {"sectors": 0, "static_tris": 0, "mu_models": 0, "mu_placed": 0, "collision_only": 0, "objects": []}
+    sector_items = {}                           # sector -> [(object, mesh)]
+    report = {"sectors": 0, "static_objects": 0, "static_tris": 0, "mu_models": 0, "mu_placed": 0, "collision_only": 0, "objects": []}
     scene = []        # (object name in the scene, reference, matrix)
 
-    # ---- static geometry, an object per sector
+    # ---- static geometry: the scene's objects again (see split_objects)
     step(2, 6, "sectors")
     by_sector = {}
     for g in r["visuals_geo"]:
         by_sector.setdefault(sector_of.get(g["visual"], -1), []).append(g)
     render_tris = []
+    mats_of = {}
+    if mesh_cf is not None:
+        flat = [(si, k, g) for si, items in sorted(by_sector.items()) for k, g in enumerate(items)]
+        res = _materials_many(mesh_cf, cfaces,
+                              [np.asarray(g["pos"], np.float32)[np.asarray(g["idx"], np.int64)].astype(np.float64)
+                               for _si, _k, g in flat], lambda f: step(2, 6, "sectors", 0.9 * f))
+        mats_of = {(si, k): r_ for (si, k, _g), r_ in zip(flat, res)}
+    # every render triangle with its sector and surface, in one set of arrays
+    surf_of, gsurf = {}, []                     # global surfaces: (shader, texture, lightmap, collision, material)
+    P, N, UV, F, TS, TSEC = [], [], [], [], [], []
+    base = 0
     for si, items in sorted(by_sector.items()):
-        surf_of, surfaces, meshes = {}, [], []
-        P, N, UV, F, S = [], [], [], [], []
-        base = 0
-        for g in items:
+        for gk, g in enumerate(items):
             sh, tex, lmap = level.split_shader(shaders[g["shader"]] if g["shader"] < len(shaders) else "")
-            key = (sh, tex, bool(lmap))
             idx = np.asarray(g["idx"], np.int64)
             pos = np.asarray(g["pos"], np.float32)
-            tris = pos[idx].astype(np.float64)
-            render_tris.append(tris)
+            render_tris.append(pos[idx].astype(np.float64))
             if mesh_cf is not None:
-                mat, hit = _materials(mesh_cf, cfaces, tris)
+                mat, hit = mats_of[(si, gk)]
             else:
                 mat, hit = np.zeros(len(idx), np.int64), np.ones(len(idx), bool)
-            # a surface per shader, texture, lighting and collision
             coll = bool(hit.mean() > 0.5)
             mats = mat[mat >= 0]
             mname = mtl_name(int(np.bincount(mats).argmax())) if len(mats) else "default"
-            key = key + (coll, mname)
+            key = (sh, tex, bool(lmap), coll, mname)
             if key not in surf_of:
-                surf_of[key] = len(surfaces)
-                surfaces.append({"name": f"{os.path.basename(tex.replace(chr(92), '/')) or 'surface'}_{len(surfaces)}",
-                                 "shader": sh or "default", "texture": tex,
-                                 "xrlc": _pick_xrlc(lib, coll, not lmap), "gamemtl": mname,
-                                 "two_sided": False})
+                surf_of[key] = len(gsurf)
+                gsurf.append({"shader": sh or "default", "texture": tex, "xrlc": _pick_xrlc(lib, coll, not lmap),
+                              "gamemtl": mname, "two_sided": False})
             P.append(pos)
             N.append(np.asarray(g["nor"], np.float32))
             UV.append(np.asarray(g["uv"], np.float32))
-            F.append(idx + base)
-            S.append(np.full(len(idx), surf_of[key]))
+            fi = idx.reshape(-1, 3)
+            F.append(fi + base)
+            TS.append(np.full(len(fi), surf_of[key], np.int32))
+            TSEC.append(np.full(len(fi), si, np.int32))
             base += len(pos)
-        if not P:
-            continue
-        mesh = {"name": "sector", "pos": np.concatenate(P), "nor": np.concatenate(N), "uv": np.concatenate(UV),
-                "faces": np.concatenate(F), "surface": np.concatenate(S)}
-        oname = f"{name}_sector_{si if si >= 0 else 'misc'}"
-        with open(os.path.join(obj_dir, oname + ".object"), "wb") as f:
-            f.write(sdk.write_object([mesh], surfaces))
-        report["sectors"] += 1
-        if si >= 0:
-            sector_names[si] = oname
-        report["static_tris"] += len(mesh["faces"])
-        report["objects"].append(oname)
-        scene.append((oname, ref_prefix + oname, np.eye(4)))
+    if P:
+        P, N, UV = np.concatenate(P), np.concatenate(N), np.concatenate(UV)
+        F, TS, TSEC = np.concatenate(F), np.concatenate(TS), np.concatenate(TSEC)
+        step(2, 6, "sectors", 0.92)
+        # the separate objects of the editor's scene: xrLC merged them into sectors; pieces that share vertices
+        # (welded by position) are one object, small pieces lying in each other's box join them (a wagon and its
+        # wheels), the terrain stays one piece of its own
+        obj_of = split_objects(P, F)
+        step(2, 6, "sectors", 0.96)
+        used_names = {}
+        order = np.argsort(obj_of, kind="stable")
+        bounds = np.searchsorted(obj_of[order], np.arange(int(obj_of.max()) + 2))
+        for oi in range(len(bounds) - 1):
+            tsel = order[bounds[oi]:bounds[oi + 1]]
+            if not len(tsel):
+                continue
+            fv = F[tsel]
+            vi, inv = np.unique(fv.reshape(-1), return_inverse=True)
+            pos = P[vi]
+            lo, hi = pos.min(0), pos.max(0)
+            origin = np.array([(lo[0] + hi[0]) / 2, lo[1], (lo[2] + hi[2]) / 2], np.float32)
+            faces = inv.reshape(-1, 3)
+            ts = TS[tsel]
+            us, sinv = np.unique(ts, return_inverse=True)
+            # the name: what it is mostly made of
+            tex = gsurf[int(us[np.bincount(sinv).argmax()])]["texture"]
+            stem = re.sub(r"[^0-9A-Za-z_]+", "_", os.path.basename(tex.replace(chr(92), "/")) or "object").strip("_")
+            big = (hi - lo).max() > 300
+            stem = "terrain" if big else stem
+            used_names[stem] = used_names.get(stem, 0) + 1
+            oname = f"{name}_{stem}_{used_names[stem]:03d}"
+            surfaces = [dict(gsurf[int(k)], name=f"{os.path.basename(gsurf[int(k)]['texture'].replace(chr(92), '/')) or 'surface'}_{n}")
+                        for n, k in enumerate(us)]
+            meshes = []
+            for si in np.unique(TSEC[tsel]):             # a mesh per sector: the sectors list them
+                m = TSEC[tsel] == si
+                mf = faces[m]
+                mv, minv = np.unique(mf.reshape(-1), return_inverse=True)
+                mesh_name = f"sector_{si}" if si >= 0 else "misc"
+                meshes.append({"name": mesh_name, "pos": pos[mv] - origin, "nor": N[vi][mv], "uv": UV[vi][mv],
+                               "faces": minv.reshape(-1, 3), "surface": sinv[m]})
+                if si >= 0:
+                    sector_items.setdefault(int(si), []).append((oname, mesh_name))
+            with open(os.path.join(obj_dir, oname + ".object"), "wb") as f:
+                f.write(sdk.write_object(meshes, surfaces))
+            M = np.eye(4)
+            M[3, :3] = origin
+            report["static_objects"] += 1
+            report["static_tris"] += len(tsel)
+            report["objects"].append(oname)
+            scene.append((oname, ref_prefix + oname, M))
+    report["sectors"] = len(sector_items)
 
     # ---- collision that no render geometry covers (invisible walls, simplified blockers)
     step(3, 6, "collision only")
@@ -190,9 +335,12 @@ def decompile(read, level_dir, out_root, progress=None):
         n = np.cross(b - a, c - a)
         n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
         covered = np.zeros(len(ct), bool)
-        for sign in (1, -1):
-            t, tri = mesh_r.cast(cen + n * 0.15 * sign, -n * sign, 0.35)
-            covered |= tri >= 0
+        CH = 200_000
+        for si_, sign in enumerate((1, -1)):
+            for s0 in range(0, len(ct), CH):
+                _t, tri = mesh_r.cast(cen[s0:s0 + CH] + n[s0:s0 + CH] * 0.15 * sign, -n[s0:s0 + CH] * sign, 0.35)
+                covered[s0:s0 + CH] |= tri >= 0
+                step(3, 6, "collision only", 0.5 * si_ + 0.5 * min(1.0, (s0 + CH) / len(ct)))
         lone = np.nonzero(~covered)[0]
         if len(lone):
             used, inv = np.unique(cfaces[lone, :3], return_inverse=True)
@@ -216,18 +364,27 @@ def decompile(read, level_dir, out_root, progress=None):
     models = {}
     for I in r["instances"]:
         models.setdefault(I["model"], []).append(I)
+    prop_mats = {}
+    if mesh_cf is not None:
+        flat = [(mid, k, insts[0], p) for mid, insts in sorted(models.items()) for k, p in enumerate(insts[0]["parts"])]
+
+        def world_of(I0, p):
+            M0 = np.asarray(I0["matrix"], np.float64)
+            return (p["pos0"][np.asarray(p["idx"], np.int64)].astype(np.float64) @ M0[:3, :3]) + M0[3, :3]
+        res = _materials_many(mesh_cf, cfaces, [world_of(I0, p) for _m, _k, I0, p in flat],
+                              lambda f: step(4, 6, "props", 0.8 * f))
+        prop_mats = {(mid, k): r_ for (mid, k, _i, _p), r_ in zip(flat, res)}
     for mid, insts in sorted(models.items()):
         I0 = insts[0]
         surfaces, P, N, UV, F, S = [], [], [], [], [], []
         base = 0
         M0 = np.asarray(I0["matrix"], np.float64)
-        for p in I0["parts"]:
+        for pk, p in enumerate(I0["parts"]):
             sh, tex, _lm = level.split_shader(shaders[p["shader"]] if p["shader"] < len(shaders) else "")
             idx = np.asarray(p["idx"], np.int64)
             mname, coll = "default", False
             if mesh_cf is not None:
-                world = (p["pos0"][idx].astype(np.float64) @ M0[:3, :3]) + M0[3, :3]
-                mat, hit = _materials(mesh_cf, cfaces, world)
+                mat, hit = prop_mats[(mid, pk)]
                 mats = mat[mat >= 0]
                 coll = bool(hit.mean() > 0.3)
                 if len(mats):
@@ -286,7 +443,7 @@ def decompile(read, level_dir, out_root, progress=None):
     parts["light.part"] = L.bytes()
     L, report["glows"] = dp.glows(lv, shaders, g)
     parts["glow.part"] = L.bytes()
-    S, report["sectors_part"], P, report["portals"] = dp.sectors_portals(lv, sector_names, g)
+    S, report["sectors_part"], P, report["portals"] = dp.sectors_portals(lv, sector_items, g)
     parts["sector.part"], parts["portal.part"] = S.bytes(), P.bytes()
     allspawn = read("spawns/all.spawn")
     report["ways"] = 0

@@ -6,8 +6,64 @@ from . import sdk
 from .xform import compose
 
 
-def load(read_raw, level_rel, progress=None):
-    """read_raw(path from rawdata) -> bytes or None; level_rel: 'levels/<name>.level'.
+def object_meshes(ob):
+    """An .object (sdk.read_object) -> meshes in its own space, one per surface:
+    [{"pos", "nor", "uv", "idx", "texture", "shader"}]."""
+    out = []
+    for mesh in ob["meshes"]:
+        faces, uvc, surf = mesh["faces"], mesh["uv"], mesh["surface"]
+        for si in np.unique(surf):
+            s = ob["surfaces"][int(si)] if int(si) < len(ob["surfaces"]) else {"shader": "default", "texture": ""}
+            sel = surf == si
+            # corners sharing a point and a uv reference share a vertex; normals smoothed over shared vertices
+            ck = faces[sel].astype(np.int64) * (1 << 31) + mesh["refs"][sel].astype(np.int64)
+            _uk, first, inv = np.unique(ck.reshape(-1), return_index=True, return_inverse=True)
+            pts = faces[sel].reshape(-1)[first]
+            pos0 = np.asarray(mesh["pos"], np.float32)[pts]
+            uv = uvc[sel].reshape(-1, 2)[first]
+            idx = inv.reshape(-1, 3).astype(np.int64)
+            tri = pos0[idx]
+            nf = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+            nor0 = np.zeros_like(pos0)
+            for c in range(3):
+                np.add.at(nor0, idx[:, c], nf)
+            nor0 /= np.maximum(np.linalg.norm(nor0, axis=1, keepdims=True), 1e-12)
+            out.append({"pos": pos0, "nor": nor0, "uv": np.asarray(uv, np.float32), "idx": idx,
+                        "texture": s.get("texture", ""), "shader": s.get("shader", "default")})
+    return out
+
+
+def _add_parts(groups, I, k, meshes, M):
+    """The meshes (own space) of instance k placed with M into the shared groups; I["parts"] gets them."""
+    R, t = M[:3, :3].astype(np.float32), M[3, :3].astype(np.float32)
+    for m in meshes:
+        pos0 = np.asarray(m["pos"], np.float32)
+        nor0 = np.asarray(m["nor"], np.float32)
+        idx = np.asarray(m["idx"], np.int64).reshape(-1, 3)
+        key = (m.get("texture", "") or "", m.get("shader", "") or "default")
+        gr = groups.setdefault(key, {"pos": [], "nor": [], "uv": [], "idx": [], "inst": [], "n": 0})
+        n0 = gr["n"]
+        I["parts"].append({"shader": key, "first": n0, "count": len(pos0), "pos0": pos0, "nor0": nor0, "idx": idx,
+                           "uv0": np.asarray(m["uv"], np.float32)})
+        gr["pos"].append(pos0 @ R + t)
+        gr["nor"].append(nor0 @ R)
+        gr["uv"].append(np.asarray(m["uv"], np.float32))
+        gr["idx"].append(idx + n0)
+        gr["inst"].append(np.full(len(idx), k, np.int32))
+        gr["n"] += len(pos0)
+        if key[0] and key[0] not in I.setdefault("textures", []):
+            I["textures"].append(key[0])
+
+
+def spawn_strings(ltx, sect):
+    """The text values of a spawn object's packet ([sect_spawndata]): where its model name is."""
+    d = ltx.get(sect + "_spawndata", {})
+    return [v.strip('"') for k, v in d.items() if k.isdigit() and v.startswith('"')]
+
+
+def load(read_raw, level_rel, progress=None, spawn_model=None):
+    """read_raw(path from rawdata) -> bytes or None; level_rel: 'levels/<name>.level'; spawn_model(strings of a spawn
+    object's packet) -> (model path, meshes in own space) or None: spawn objects drawn with their models.
     -> {"meshes", "instances", "objects", "missing", "verts", "tris"}"""
     main = read_raw(level_rel)
     if main is None:
@@ -28,7 +84,7 @@ def load(read_raw, level_rel, progress=None):
         if ref not in cache:
             data = read_raw("objects/" + ref + ".object")
             try:
-                cache[ref] = sdk.read_object(data) if data else None
+                cache[ref] = object_meshes(sdk.read_object(data)) if data else None
             except Exception:  # noqa: BLE001 - shown as missing
                 cache[ref] = None
         ob = cache[ref]
@@ -41,38 +97,7 @@ def load(read_raw, level_rel, progress=None):
         k = len(instances)
         I = {"kind": "sdk", "matrix": M, "matrix0": M.copy(), "parts": [], "id": k, "name": o.get("name", sect),
              "section": sect, "visual": ref, "textures": []}
-        R, t = M[:3, :3].astype(np.float32), M[3, :3].astype(np.float32)
-        for mesh in ob["meshes"]:
-            faces, uvc, surf = mesh["faces"], mesh["uv"], mesh["surface"]
-            for si in np.unique(surf):
-                s = ob["surfaces"][int(si)] if int(si) < len(ob["surfaces"]) else {"shader": "default", "texture": ""}
-                sel = surf == si
-                # corners sharing a point and a uv reference share a vertex; normals smoothed over shared vertices
-                ck = faces[sel].astype(np.int64) * (1 << 31) + mesh["refs"][sel].astype(np.int64)
-                uk, first, inv = np.unique(ck.reshape(-1), return_index=True, return_inverse=True)
-                pts = faces[sel].reshape(-1)[first]
-                pos0 = np.asarray(mesh["pos"], np.float32)[pts]
-                uv = uvc[sel].reshape(-1, 2)[first]
-                idx = inv.reshape(-1, 3).astype(np.int64)
-                tri = pos0[idx]
-                nf = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-                nor0 = np.zeros_like(pos0)
-                for c in range(3):
-                    np.add.at(nor0, idx[:, c], nf)
-                nor0 /= np.maximum(np.linalg.norm(nor0, axis=1, keepdims=True), 1e-12)
-                key = (s.get("texture", ""), s.get("shader", "default"))
-                gr = groups.setdefault(key, {"pos": [], "nor": [], "uv": [], "idx": [], "inst": [], "n": 0})
-                n0 = gr["n"]
-                I["parts"].append({"shader": key, "first": n0, "count": len(pos0), "pos0": pos0, "nor0": nor0,
-                                   "idx": idx, "uv0": uv})
-                gr["pos"].append(pos0 @ R + t)
-                gr["nor"].append(nor0 @ R)
-                gr["uv"].append(uv)
-                gr["idx"].append(idx + n0)
-                gr["inst"].append(np.full(len(idx), k, np.int32))
-                gr["n"] += len(pos0)
-                if key[0] and key[0] not in I["textures"]:
-                    I["textures"].append(key[0])
+        _add_parts(groups, I, k, ob, M)
         instances.append(I)
     # lights, glows and way points: small boxes the view can pick and move (saved back into their parts)
     box_v = np.array([[x, y, z] for x in (-.2, .2) for y in (-.2, .2) for z in (-.2, .2)], np.float32)
@@ -115,8 +140,20 @@ def load(read_raw, level_rel, progress=None):
             if not sect.startswith("object_") or sect.count("_") != 1 or "position" not in o:
                 continue
             section = ltx.get(sect + "_spawndata", {}).get("name", "")
-            marker("spawn", sect, o.get("name", sect), [float(x) for x in o["position"].split(",")], "spawn.part",
-                   "position", {"group": section})
+            pos = [float(x) for x in o["position"].split(",")]
+            rot = [float(x) for x in o.get("rotation", "0,0,0").split(",")]
+            model = spawn_model(spawn_strings(ltx, sect)) if spawn_model else None
+            if model is not None:            # the object's model where it will stand in the game
+                M = compose(np.asarray(pos, np.float64), (rot[1], rot[0], rot[2]), np.ones(3))
+                k = len(instances)
+                I = {"kind": "sdk", "marker": "spawn", "matrix": M, "matrix0": M.copy(), "parts": [], "id": k,
+                     "name": o.get("name", sect), "section": sect, "visual": model[0], "textures": [],
+                     "part": "spawn.part", "pos_key": "position", "group": section, "rot_key": "rotation"}
+                _add_parts(groups, I, k, model[1], M)
+                instances.append(I)
+                markers["spawn_models"] = markers.get("spawn_models", 0) + 1
+            else:
+                marker("spawn", sect, o.get("name", sect), pos, "spawn.part", "position", {"group": section})
             markers["spawn"] += 1
     data = read_raw(part_dir + "way.part")
     if data:
@@ -159,6 +196,9 @@ def save_part(part_text, instances, edited, part_name="scene_object.part"):
             if I.get("marker") != "way":
                 ch["position"] = sdk.fvec(pos)
                 changes.setdefault(I["section"] + "_attached_0", {})["position"] = sdk.fvec(pos)
+            if I.get("rot_key"):                       # spawn objects with a model turn too
+                ch[I["rot_key"]] = sdk.fvec((hpb[1], hpb[0], hpb[2]))
+                changes.setdefault(I["section"] + "_attached_0", {})["rotation"] = sdk.fvec((hpb[1], hpb[0], hpb[2]))
         else:
             ch.update({"position": sdk.fvec(pos), "rotation": sdk.fvec((hpb[1], hpb[0], hpb[2])), "scale": sdk.fvec(scale)})
     out = sdk.Ltx()

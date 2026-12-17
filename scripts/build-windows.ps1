@@ -52,6 +52,7 @@ if (-not $NoBuild) {
 
     Step "Native helpers (LZHUF)"
     & $py (Join-Path $root "scripts\build_native.py")
+    & $py (Join-Path $root "scripts\build_rust.py")
 
     Step "PyInstaller ($version)"
     if (Test-Path $app) { Remove-Item $app -Recurse -Force }

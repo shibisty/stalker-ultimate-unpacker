@@ -10,8 +10,8 @@ import numpy as np
 from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, QSortFilterProxyModel, Qt, QTimer
 from PyQt6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPen, QPixmap, QPolygonF, QStandardItem, QStandardItemModel
 from PyQt6.QtGui import QAction
-from PyQt6.QtWidgets import (QAbstractItemView, QHBoxLayout, QLabel, QLayout, QLineEdit, QMenu, QToolButton, QTreeView,
-                             QVBoxLayout, QWidget)
+from PyQt6.QtWidgets import (QAbstractItemView, QHBoxLayout, QLayout, QLineEdit, QMenu, QPushButton, QSizePolicy, QToolButton,
+                             QTreeView, QVBoxLayout, QWidget)
 
 from .i18n import tr
 
@@ -84,18 +84,40 @@ class _Filter(QSortFilterProxyModel):
     def __init__(self):
         super().__init__()
         self.words = []
+        self.cats_off = set()        # kinds left out of the list (they stay in the view)
         self.setRecursiveFilteringEnabled(True)
 
     def set_words(self, text):
         self.words = [w for w in text.lower().split() if w]
         self.invalidateFilter()
 
+    def set_cats_off(self, cats):
+        self.cats_off = set(cats)
+        self.invalidateFilter()
+
     def filterAcceptsRow(self, row, parent):
-        if not self.words:
+        if not self.words and not self.cats_off:
             return True
         idx = self.sourceModel().index(row, 0, parent)
+        k = idx.data(ROLE_K)
+        if k is None or k < 0:                  # a group: shown when one of its objects is (recursive filtering)
+            if self.cats_off:
+                return False
+        elif (idx.data(ROLE_CAT) or "item") in self.cats_off:
+            return False
         hay = (idx.data(ROLE_SEARCH) or "").lower()
         return all(w in hay for w in self.words)
+
+
+class _StayMenu(QMenu):
+    """A menu of check boxes that stays open while they are clicked."""
+
+    def mouseReleaseEvent(self, e):
+        a = self.activeAction()
+        if a is not None and a.isCheckable() and a.isEnabled():
+            a.trigger()
+            return
+        super().mouseReleaseEvent(e)
 
 
 # ---- icons: drawn here, so they look the same everywhere and follow no icon theme
@@ -198,6 +220,11 @@ def icon(cat):
         p.drawPolygon(P([(4, 26), (16, 4), (28, 26)]))
         p.drawLine(QPointF(10, 15), QPointF(22, 15))
         p.drawLine(QPointF(16, 4), QPointF(16, 26))
+    elif cat == "particles":
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawPolygon(P([(16, 2), (24, 13), (25, 21), (21, 28), (16, 30), (10, 28), (7, 21), (9, 14), (13, 18)]))
+        p.setBrush(QColor("#ffd54f"))
+        p.drawPolygon(P([(16, 14), (20, 21), (19, 26), (16, 28), (13, 26), (12, 21)]))
     elif cat == "group":
         p.drawRoundedRect(QRectF(3, 8, 26, 19), 3, 3)
         p.drawRect(QRectF(3, 5, 11, 5))
@@ -220,17 +247,18 @@ class Outliner(QWidget):
         super().__init__(parent)
         self.view = view
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setContentsMargins(6, 6, 6, 0)
         head = QHBoxLayout()
-        h = QLabel(tr("sc.title").upper())
-        h.setObjectName("h2")
-        head.addWidget(h)
-        head.addStretch(1)
+        head.addStretch(1)          # the panel's title (the dock) says "Scene"
         self.follow = QToolButton()
         self.follow.setText("◎ " + tr("sc.follow"))
         self.follow.setToolTip(tr("sc.follow_tip"))
         self.follow.setCheckable(True)
         self.follow.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        # on: the orange of the row it follows, a filled dot and "on"; off: a plain outlined button
+        self.follow.setStyleSheet("QToolButton { border: 1px solid palette(mid); border-radius: 4px; padding: 2px 8px; }"
+                                  "QToolButton:checked { background: #c76a1a; color: white; border-color: #e08a3a;"
+                                  " font-weight: bold; }")
         self.follow.toggled.connect(self._follow_toggled)
         head.addWidget(self.follow)
         lay.addLayout(head)
@@ -239,16 +267,19 @@ class Outliner(QWidget):
         self.search.setClearButtonEnabled(True)
         lay.addWidget(self.search)
         # kinds of objects: a check button with the icon each, and the same as a list with titles
+        # kinds of objects: the icon buttons leave a kind out of this list (it stays in the view); the list under them
+        # (check box, icon, title) shows or hides a kind in the view
         self.types = QWidget()
         self.types_flow = FlowLayout(self.types)
         lay.addWidget(self.types)
-        self.cat_buttons, self.cat_actions, self.cat_hidden = {}, {}, set()
-        self.types_menu_btn = QToolButton()
-        self.types_menu_btn.setText(tr("sc.types") + " ▾")
-        self.types_menu_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.cat_buttons, self.cat_actions, self.cat_hidden, self.cat_unlisted = {}, {}, set(), set()
+        self.types_menu_btn = QPushButton()
         self.types_menu_btn.setToolTip(tr("sc.types_tip"))
-        self.types_menu_btn.setStyleSheet("QToolButton::menu-indicator { image: none; width: 0; }")
-        self.types_menu = QMenu(self)
+        self.types_menu_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.types_menu_btn.setStyleSheet("QPushButton { text-align: left; padding: 4px 8px; }"
+                                          "QPushButton::menu-indicator { subcontrol-position: right center; right: 8px; }")
+        lay.addWidget(self.types_menu_btn)
+        self.types_menu = _StayMenu(self)
         self.types_menu_btn.setMenu(self.types_menu)
         self.model = QStandardItemModel()
         self.proxy = _Filter()
@@ -292,6 +323,8 @@ class Outliner(QWidget):
         self.rows = {}
         props, objs, sdk_objs, sdk_marks, pss = {}, {}, {}, {}, {}
         for k, I in enumerate(instances):
+            if I.get("deleted"):
+                continue
             if I.get("kind") == "prop":
                 props.setdefault(I.get("model", 0), []).append(k)
             elif I.get("kind") == "spawn":
@@ -385,16 +418,19 @@ class Outliner(QWidget):
     def _build_types(self):
         while self.types_flow.count():
             w = self.types_flow.takeAt(0).widget()
-            if w is not None and w is not self.types_menu_btn:
+            if w is not None:
                 w.deleteLater()
         self.types_menu.clear()
-        self.cat_buttons, self.cat_actions, self.cat_hidden = {}, {}, set()
+        self.cat_buttons, self.cat_actions, self.cat_hidden, self.cat_unlisted = {}, {}, set(), set()
+        self.proxy.set_cats_off(())
         counts = {}
         for k, it in self.rows.items():
             c = it.data(ROLE_CAT) or "item"
             counts[c] = counts.get(c, 0) + 1
         cats = [c for c in CATEGORY_ORDER if c in counts] + sorted(c for c in counts if c not in CATEGORY_ORDER)
         self.types.setVisible(len(cats) > 1)
+        self.types_menu_btn.setVisible(len(cats) > 1)
+        self._cats = cats
         for c in cats:
             title = tr("sc.cat_" + c) if tr("sc.cat_" + c) != "sc.cat_" + c else c
             b = QToolButton()
@@ -403,10 +439,10 @@ class Outliner(QWidget):
             b.setCheckable(True)
             b.setChecked(True)
             b.setAutoRaise(True)
-            b.setToolTip(f"{title} ({counts[c]})")
+            b.setToolTip(tr("sc.list_tip", t=title, n=counts[c]))
             b.setStyleSheet("QToolButton { border: 1px solid transparent; border-radius: 4px; padding: 1px; }"
                             "QToolButton:checked { border-color: palette(mid); background: palette(base); }")
-            b.toggled.connect(lambda on, c=c: self.set_category(c, on))
+            b.toggled.connect(lambda on, c=c: self.set_listed(c, on))
             self.types_flow.addWidget(b)
             self.cat_buttons[c] = b
             a = QAction(icon(c), f"{title}  ({counts[c]})", self)
@@ -418,13 +454,18 @@ class Outliner(QWidget):
         self.types_menu.addSeparator()
         self.types_menu.addAction(tr("sc.types_all"), lambda: [self.set_category(c, True) for c in cats])
         self.types_menu.addAction(tr("sc.types_none"), lambda: [self.set_category(c, False) for c in cats])
-        self.types_flow.addWidget(self.types_menu_btn)
         self._dim_buttons()
+        self._types_label()
+
+    def _types_label(self):
+        n = len(self.cat_hidden)
+        self.types_menu_btn.setText(tr("sc.map_all") if not n else tr("sc.map_hidden", n=n, m=len(getattr(self, "_cats", []))))
 
     def _dim_buttons(self):
+        """A kind left out of the list: its button faded."""
         for c, b in self.cat_buttons.items():
             eff = b.graphicsEffect()
-            if c in self.cat_hidden:
+            if c in self.cat_unlisted:
                 if eff is None:
                     from PyQt6.QtWidgets import QGraphicsOpacityEffect
                     eff = QGraphicsOpacityEffect(b)
@@ -433,12 +474,26 @@ class Outliner(QWidget):
             elif eff is not None:
                 b.setGraphicsEffect(None)
 
+    def set_listed(self, cat, on):
+        """A kind in this list or out of it; the view keeps showing it."""
+        (self.cat_unlisted.discard if on else self.cat_unlisted.add)(cat)
+        b = self.cat_buttons.get(cat)
+        if b is not None and b.isChecked() != on:
+            b.blockSignals(True)
+            b.setChecked(on)
+            b.blockSignals(False)
+        self.proxy.set_cats_off(self.cat_unlisted)
+        if not self.cat_unlisted:
+            for r in range(self.model.rowCount()):
+                self.tree.expand(self.proxy.mapFromSource(self.model.index(r, 0)))
+        self._dim_buttons()
+
     def set_category(self, cat, on):
-        """Show or hide every object of a kind; the button, the list entry and the rows follow."""
+        """Show or hide every object of a kind in the view; its entry and the rows' check boxes follow."""
         if (cat not in self.cat_hidden) == on:
             return
         (self.cat_hidden.discard if on else self.cat_hidden.add)(cat)
-        for w in (self.cat_buttons.get(cat), self.cat_actions.get(cat)):
+        for w in (self.cat_actions.get(cat),):
             if w is not None and w.isChecked() != on:
                 w.blockSignals(True)
                 w.setChecked(on)
@@ -451,7 +506,7 @@ class Outliner(QWidget):
             self.rows[k].setCheckState(st)
         self._fix_groups()
         self._busy = False
-        self._dim_buttons()
+        self._types_label()
 
     def _fix_groups(self):
         """A group row checked when any of its objects is shown, unchecked when none is."""
@@ -507,6 +562,7 @@ class Outliner(QWidget):
 
     # ---- follow: the list keeps to what the active view looks at
     def _follow_toggled(self, on):
+        self.follow.setText(("◉ " if on else "◎ ") + tr("sc.follow") + (" · " + tr("sc.follow_on") if on else ""))
         if on:
             self._follow_state = None
             self._follow_timer.start()

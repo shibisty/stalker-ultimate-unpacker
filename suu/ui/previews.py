@@ -164,7 +164,7 @@ class TextView(QWidget):
         self.ed.setFoldMarginColors(QColor(p["panel"]), QColor(p["panel"]))
         self.ed.setCaretForegroundColor(fg)
         self.ed.setSelectionBackgroundColor(QColor(p["accent"]))
-        self.ed.setSelectionForegroundColor(QColor("#ffffff"))
+        self.ed.setSelectionForegroundColor(QColor(p["on_accent"]))
         self.ed.setMatchedBraceBackgroundColor(QColor(p["panel2"]))
         self.ed.setMatchedBraceForegroundColor(QColor(p["sel"]))
 

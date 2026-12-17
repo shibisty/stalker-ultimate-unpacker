@@ -72,7 +72,7 @@ class LevelEdit:
         """Props whose placement differs from the one the step `key` last used."""
         out = []
         for k, I in enumerate(self.instances):
-            if I.get("kind") != "prop":
+            if I.get("kind") not in ("prop", "static"):      # static: a piece of a decompiled level's geometry
                 continue
             ref = I.get(key, I["matrix0"])
             if not np.allclose(ref, I["matrix"], atol=1e-6):
@@ -388,7 +388,7 @@ class LevelEdit:
             self.collision()
         if self.sun is None:
             raise EditError("the level has no sun light")
-        moved = self.moved_props("light_matrix")
+        moved = [k for k in self.moved_props("light_matrix") if self.instances[k].get("kind") == "prop"]
         scale = relight.level_scale(self.mesh, self.instances, self.sun) if moved else None
         n = 0
         for i, k in enumerate(moved):
