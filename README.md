@@ -94,8 +94,8 @@ light themes, several languages. The formats are ported from the `@gmvjs/xray-v1
   (wireframe of `level.cform`), redrawn after each recomputation. The selected object has Blender-like handles:
   arrows and a square to move, rings to rotate, boxes and a circle to scale (mode buttons ✥ ⟳ ⤢), dragged right in
   the view. **Recompute** does everything; its menu runs one step (only light, only collision…).
-- **Decompiling a level into the X-Ray SDK format** (button "Compiled ▾" → "Decompile into rawdata…", or the context
-  menu of a `level` file): `rawdata/` next to `gamedata` (or a chosen folder when the game is read-only) gets
+- **Decompiling a level into the X-Ray SDK format** (the "Game | Editor" switch over the level: Editor opens the level's SDK scene and, when
+  there is none yet, makes it first; or the context menu of a `level` file): `rawdata/` next to `gamedata` (or a chosen folder when the game is read-only) gets
   `levels/<name>.level` and `levels/<name>/scene_object.part` (LTX, as SDK 0.7 and IX-Ray save them) and
   `objects/levels/<name>/`: the static geometry as an `.object` per sector, the collision that has no render geometry
   (invisible walls) as one more, and every multiple-usage model once in model space, placed by the scene as many
@@ -134,9 +134,15 @@ light themes, several languages. The formats are ported from the `@gmvjs/xray-v1
   `spawn.part`. The Static objects panel places `rawdata/objects` into an SDK scene (`scene_object.part`). Placed
   objects are kept in the game's save until exported / saved. SDK scenes draw spawn objects with their models, like
   compiled levels. CoP's monsters and stalkers are not in its `all.spawn` (squads make them), so it has none to copy.
-- **To the game.** From an SDK scene: moved static objects (vertices in `level.geom`/`level.geomx`, no xrLC - the
-  light stays from the old place), props, spawn objects and placed spawn go straight into the compiled level, with
+- **To the game.** From an SDK scene: moved static objects (vertices in `level.geom`/`level.geomx`, no xrLC; sky and sun
+  measured again per vertex and lightmap texel, a visual of its own in a new sector), props, spawn objects and placed spawn go straight into the compiled level, with
   collision and the AI grid.
+  Each export starts from the game's own files (`gamedata/suu_export.json` lists what exports wrote; a mod's file
+  is kept as `.suu_base`), so exporting twice gives the same files and errors never pile up; the AI grid is rebuilt
+  only under collision that changed; objects standing on NPC routes are reported.
+- **Build the level (our xrLC).** The whole level from the SDK scene - geometry, `level.geomx`, props, collision,
+  sectors; lightmaps (charts, packing, sky and sun per texel; terrain keeps its `_lm`) or light per vertex; no static
+  lamps or LODs yet. SoC escape: about 3 minutes on 2 cores with the Rust ray caster.
 - **Profile and saves.** Settings (language, theme, window, recent sources, folders, cache) live in `unpacker.ini`
   next to the program (when it can be written; else in the user's settings folder; `SUU_PROFILE` points elsewhere);
   the first start takes over the old registry settings. Every opened source - a game folder, an archive, a model
@@ -471,6 +477,10 @@ Testing was done on real game files. Read sample: about every 40th file of each 
     suu/ui/placing.py            placing objects on a level, their save, writing them
     suu/ui/place_panels.py       the Spawner and Static objects panels
     suu/core/static_export.py    moved static objects of an SDK scene into the compiled level (vertices, bounds)
+    suu/core/lightmap.py         our xrLC's lightmaps: charts, skyline packing into pages, baking, DDS
+    suu/core/export_base.py      what an export starts from: the game's own files (manifest, .suu_base, shared files merged)
+    suu/core/xrlc.py             our xrLC: SDK scene -> level, level.geom(x), level.cform (draft vertex light)
+    suu/core/lmap_edit.py        lightmap texels edited in place (DXT5: only touched blocks encoded again)
     suu/ui/game_export.py        To the game: the SDK scene compared with its compiled level
     suu/ui/zones.py              window zones: docks left, right and bottom, the layout saved
     suu/ui/docs_window.py        the docs window (docs/CONTROLS*.md, README, docs/*.md)

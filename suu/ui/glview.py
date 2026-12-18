@@ -14,7 +14,7 @@ from PyQt6.QtGui import QAction, QActionGroup, QBrush, QColor, QFont, QImage, QM
 from PyQt6.QtOpenGL import (QOpenGLBuffer, QOpenGLShader, QOpenGLShaderProgram, QOpenGLTexture, QOpenGLVersionFunctionsFactory,
                             QOpenGLVersionProfile)
 from PyQt6.QtOpenGLWidgets import QOpenGLWidget
-from PyQt6.QtWidgets import (QDoubleSpinBox, QGridLayout, QHBoxLayout, QLabel, QMenu, QProgressBar, QPushButton, QToolButton,
+from PyQt6.QtWidgets import (QComboBox, QDoubleSpinBox, QLineEdit, QSpinBox, QGridLayout, QHBoxLayout, QLabel, QMenu, QProgressBar, QPushButton, QToolButton,
                              QVBoxLayout, QWidget)
 
 from ..core import dds, tga
@@ -24,6 +24,7 @@ from .i18n import tr
 
 GL_TRIANGLES, GL_UNSIGNED_INT, GL_FLOAT = 0x0004, 0x1405, 0x1406
 GL_DEPTH_TEST, GL_BLEND, GL_CULL_FACE = 0x0B71, 0x0BE2, 0x0B44
+GL_GREATER = 0x0204
 GL_COLOR_BUFFER_BIT, GL_DEPTH_BUFFER_BIT = 0x4000, 0x0100
 GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA = 0x0302, 0x0303
 GL_FRONT_AND_BACK, GL_LINE, GL_FILL = 0x0408, 0x1B01, 0x1B02
@@ -98,10 +99,14 @@ FLY_VK_MAC = {33: _K.Key_BracketLeft, 30: _K.Key_BracketRight, 13: _K.Key_W, 0: 
 FLY_SCAN_WIN.update({0x22: _K.Key_G, 0x13: _K.Key_R, 0x14: _K.Key_T, 0x2D: _K.Key_X, 0x15: _K.Key_Y, 0x2C: _K.Key_Z})
 FLY_SCAN_XKB.update({42: _K.Key_G, 27: _K.Key_R, 28: _K.Key_T, 53: _K.Key_X, 29: _K.Key_Y, 52: _K.Key_Z})
 FLY_VK_MAC.update({5: _K.Key_G, 15: _K.Key_R, 17: _K.Key_T, 7: _K.Key_X, 16: _K.Key_Y, 6: _K.Key_Z})
+# L: select touching (D is already there: Ctrl+D duplicates)
+FLY_SCAN_WIN[0x26] = _K.Key_L
+FLY_SCAN_XKB[46] = _K.Key_L
+FLY_VK_MAC[37] = _K.Key_L
 # Qt has no key codes for Cyrillic letters: key() is the upper-case letter's code point (ЙЦУКЕН places of QWE.. ; Ukrainian І is on S)
 FLY_CYRILLIC = {ord(c): k for c, k in (("Х", _K.Key_BracketLeft), ("Ъ", _K.Key_BracketRight), ("Ї", _K.Key_BracketRight), ("Ц", _K.Key_W), ("Ф", _K.Key_A), ("Ы", _K.Key_S), ("І", _K.Key_S), ("В", _K.Key_D),
                                        ("Й", _K.Key_Q), ("У", _K.Key_E), ("С", _K.Key_C), ("П", _K.Key_G), ("К", _K.Key_R),
-                                       ("Е", _K.Key_T), ("Ч", _K.Key_X), ("Н", _K.Key_Y), ("Я", _K.Key_Z))}
+                                       ("Е", _K.Key_T), ("Ч", _K.Key_X), ("Н", _K.Key_Y), ("Я", _K.Key_Z), ("Д", _K.Key_L))}
 GL_LEQUAL, GL_ALWAYS = 0x0203, 0x0207
 INSPECTOR_W = 400
 AXIS_COLORS = {"x": QColor(230, 70, 80), "y": QColor(120, 200, 60), "z": QColor(70, 130, 240)}
@@ -121,10 +126,16 @@ class Camera:
     def __init__(self, eye=None, yaw=0.6, pitch=0.3, ortho=False, osize=50.0):
         self.eye = QVector3D(eye) if eye is not None else QVector3D()
         self.yaw, self.pitch, self.ortho, self.osize, self.face = yaw, pitch, ortho, osize, None
+GROUP_COLOR = (0.3, 0.95, 1.0)     # an anomaly zone's members
 HL_COLOR = (1.0, 0.62, 0.1)
 
 
 from ..core.xform import compose, decompose, hpb_matrix, matrix_hpb  # noqa: E402,F401  (kept importable from here)
+
+
+def _same_list(a, b):
+    a, b = a or [], b or []
+    return len(a) == len(b) and all(x is y or x == y for x, y in zip(a, b))
 
 
 class GLView(QOpenGLWidget):
@@ -136,10 +147,11 @@ class GLView(QOpenGLWidget):
     sceneEdited = pyqtSignal()                 # an instance moved, turned or scaled
     exportRequested = pyqtSignal()
     recomputeRequested = pyqtSignal(str)       # "collision", "ai", "graph", "light", "all"
-    decompileRequested = pyqtSignal()
     placeRequested = pyqtSignal(str, object)
     placedChanged = pyqtSignal()
-    gameExportRequested = pyqtSignal()         # an SDK scene -> its compiled level               # an object placed by the spawner / library was removed   # a row of the spawner or the library dropped here: (payload, point)
+    gameExportRequested = pyqtSignal()         # an SDK scene -> its compiled level
+    resetRequested = pyqtSignal()              # an SDK scene: the compiled level back as the game has it
+    buildRequested = pyqtSignal()              # an SDK scene -> a new compiled level (our xrLC)               # an object placed by the spawner / library was removed   # a row of the spawner or the library dropped here: (payload, point)
 
     def __init__(self):
         super().__init__()
@@ -168,7 +180,7 @@ class GLView(QOpenGLWidget):
         self._split_drag = None
         self.gizmo_mode = "move"
         self.overlays = {}        # "ai" / "cform" -> CPU data + GPU buffers
-        self.show_overlay = {"ai": False, "cform": False}
+        self.show_overlay = {"ai": False, "cform": False, "grass": False}
         self._cube_hits, self._label_hits, self._gizmo_hits = {}, {}, {}
         self.dist = 3.0
         self.yaw, self.pitch = 0.6, 0.3
@@ -178,6 +190,9 @@ class GLView(QOpenGLWidget):
         self.lighting = True
         self.detail = True
         self.grass = True
+        self.zones_on, self.restrictors_on = True, False   # anomalies / radiation drawn; plain restrictors not
+        self.lamps_on = False                              # the lamps' ranges (the selected lamp's: always)
+        self.portals_on = False                            # portals between sectors
         self.bright = 1.0
         self._keys = set()
         self._last = None
@@ -206,7 +221,7 @@ class GLView(QOpenGLWidget):
         bar.setSpacing(4)
         style = "QToolButton, QPushButton { color:#e8ecf0; background:rgba(20,24,28,170); padding:2px 8px; border-radius:3px; border: none; }" \
                 "QToolButton:checked, QPushButton:checked { background:rgba(60,120,200,210); }" \
-                "QToolButton::menu-indicator { subcontrol-position: right center; }"
+                "QToolButton::menu-indicator { image: none; width: 0px; }"
         # what is drawn: one menu of switches
         self.view_btn = QToolButton()
         self.view_btn.setText(tr("view.menu") + " ▾")
@@ -231,6 +246,10 @@ class GLView(QOpenGLWidget):
         switch("ai", tr("view.ai"), False, lambda v: self._toggle_overlay("ai", v))
         switch("cform", tr("view.cform"), False, lambda v: self._toggle_overlay("cform", v))
         switch("particles", tr("view.particles"), True, self._set_particles_on)
+        switch("zones", tr("view.zones"), True, lambda v: (setattr(self, "zones_on", v), self.update()))
+        switch("restrictors", tr("view.restrictors"), False, lambda v: (setattr(self, "restrictors_on", v), self.update()))
+        switch("lamps", tr("view.lamps"), False, lambda v: (setattr(self, "lamps_on", v), self.update()))
+        switch("portals", tr("view.portals"), False, lambda v: (setattr(self, "portals_on", v), self.update()))
         self.view_btn.setMenu(vm)
         self.level_actions = [self.view_actions[k] for k in ("light", "detail", "grass", "ai", "cform", "particles")]
         # 1 - 4 views
@@ -264,7 +283,6 @@ class GLView(QOpenGLWidget):
         self.rc_btn = QToolButton()
         self.rc_btn.setText(tr("rc.button"))
         self.rc_btn.setToolTip(tr("rc.all_tip"))
-        self.rc_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         self.rc_btn.clicked.connect(lambda: self.recomputeRequested.emit("all"))
         rm = QMenu(self)
         self.rc_actions = {}
@@ -276,14 +294,26 @@ class GLView(QOpenGLWidget):
             if key == "all":
                 rm.addSeparator()
         rm.setToolTipsVisible(True)
-        self.rc_btn.setMenu(rm)
+        self.rc_box, self.rc_menu_btn = self._split_box(self.rc_btn, rm)
         self.hint = QLabel("")
         self.hint.setWordWrap(True)
         self.hint.setStyleSheet("color:#e8ecf0; background:rgba(20,24,28,150); padding:2px 6px; border-radius:3px;")
         self.hint.hide()   # only short messages (the flight speed); the controls are in Docs -> Controls
         # compiled level or its decompiled SDK scene
-        self.source_btn = QToolButton()
-        self.source_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        # Game | Editor: the compiled level or its SDK scene (made from the level when there is none yet)
+        self.source_btn = QWidget()
+        _sl = QHBoxLayout(self.source_btn)
+        _sl.setContentsMargins(0, 0, 0, 0)
+        _sl.setSpacing(0)
+        self._src_btns = {}
+        for key in ("compiled", "sdk"):
+            b = QToolButton()
+            b.setCheckable(True)
+            b.setAutoExclusive(False)
+            b.setText(tr("src.game" if key == "compiled" else "src.editor"))
+            b.clicked.connect(lambda _c=False, k=key: self._source_clicked(k))
+            _sl.addWidget(b)
+            self._src_btns[key] = b
         self.source_btn.hide()
         self._source_switch = None
         # the sky: a weather hour or a cube map of the game's textures/sky
@@ -298,15 +328,29 @@ class GLView(QOpenGLWidget):
         self.export_btn = QToolButton()
         self.export_btn.clicked.connect(self.exportRequested.emit)
         self.export_btn.hide()
-        self.game_btn = QToolButton()          # SDK scene: straight into the compiled level
+        # SDK scene: one block of two clearly apart buttons - "To the game" (quick export) | ▾ (build anew, reset)
+        self.game_btn = QToolButton()
         self.game_btn.clicked.connect(self.gameExportRequested.emit)
-        self.game_btn.hide()
+
+        gm = QMenu(self)
+        self.reset_action = gm.addAction(tr("rb.action"), self.resetRequested.emit)
+        self.reset_action.setToolTip(tr("rb.tip"))
+        gm.setToolTipsVisible(True)
+        self.game_box, self.game_menu_btn = self._split_box(self.game_btn, gm)
+        self.game_box.hide()
         self._source_current = "compiled"
-        self.edit_widgets = [self.layout_btn, self.rc_btn] + list(self.gizmo_btns.values())
-        for w in [self.view_btn, self.sky_btn, self.source_btn] + self.edit_widgets + [self.export_btn, self.game_btn]:
+        self.edit_widgets = [self.layout_btn, self.rc_box] + list(self.gizmo_btns.values())
+        for w in [self.view_btn, self.sky_btn, self.source_btn] + self.edit_widgets + [self.export_btn, self.game_box]:
             w.setStyleSheet(style)
             w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             bar.addWidget(w)
+        r_ = "QToolButton { border-radius:0; }"
+        for main, arrow in ((self.game_btn, self.game_menu_btn), (self.rc_btn, self.rc_menu_btn)):
+            main.setStyleSheet(style + r_ + "QToolButton { border-top-left-radius:3px; border-bottom-left-radius:3px; }")
+            arrow.setStyleSheet(style + r_ + "QToolButton { border-top-right-radius:3px; border-bottom-right-radius:3px;"
+                                " padding:2px 7px; }")
+            main.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            arrow.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         bar.addStretch(1)
         lay.addLayout(bar)
         lay.addStretch(1)
@@ -327,7 +371,18 @@ class GLView(QOpenGLWidget):
         lay.addWidget(self.hint)
         # selection: the picked instance, its highlight, the edit in progress, undo
         self.sel = None
+        self.sel_extra = set()      # more selected instances (Ctrl / Shift + click); sel is the active one
+        self.duplicator = None      # callback: [instance ids] -> new ids (copies placed where they are)
+        self.creator = None         # callback: (kind, point) -> new id: "light", "glow", "way", "restrictor"
+        self.brush = None           # terrain / grass brush: {"mode", "r", "s", "model"} while it is on
+        self.grass_strokes = []     # grass strokes of the scene (played on the game's level.details on export)
+        self.brush_done = None      # callback after a stroke (the grass map, the save state)
+        self._paint = None
+        self._build_brush_panel()
+        self.way_ops = None         # callback: "add" / "link" / "unlink" on the selected way points
         self._hl = None             # (IBO, element count) of the selected instance's triangles
+        self._hl2 = None            # ... of its group (an anomaly zone's anomalies and artefact ways)
+        self.group = set()
         self._hl_dirty = False
         self._tris = {}             # instance -> its triangles (global ids)
         self._upd = set()           # instances whose vertices must go to the card
@@ -336,7 +391,11 @@ class GLView(QOpenGLWidget):
         self.setAcceptDrops(True)
         self._op = None             # {"mode": move/rotate/scale, "axis", "m0", "x0", "hit0"}
         self.undo = []
-        self.edited = set()         # instances changed since the scene was loaded
+        from .history import History, TouchSet
+        self.history = History(self)   # Ctrl+Z / Ctrl+Y over every edit of the scene
+        self.sceneEdited.connect(lambda: self.history.touch())
+        self.placedChanged.connect(lambda: self.history.touch())
+        self.edited = TouchSet(self.history.touch)   # instances changed since the scene was saved
         self._press = None
         self.inspector = self._make_inspector()
         lay.insertWidget(1, self.inspector, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
@@ -370,21 +429,129 @@ class GLView(QOpenGLWidget):
                 sb.valueChanged.connect(self._spin_edit)
                 g.addWidget(sb, r, c + 1)
                 self.ins_spin[key, c] = sb
+        # zones (anomalies, radiation): type, size, power, artefacts
+        self.zone_rows = []
+        self.zone_type_label = QLabel(tr("zone.type"))
+        self.zone_type = QComboBox()
+        self.zone_type.setMaxVisibleItems(24)
+        self.zone_type.currentIndexChanged.connect(self._zone_type_changed)
+        g.addWidget(self.zone_type_label, 5, 0)
+        g.addWidget(self.zone_type, 5, 1, 1, 3)
+        self.zone_types = None      # callback: instance -> [(label, section)] of the same server class, or []
+        lab = QLabel(tr("zone.size"))
+        self.zone_size = QDoubleSpinBox()
+        self.zone_size.setRange(0.05, 2000)
+        self.zone_size.setDecimals(2)
+        self.zone_size.setSingleStep(0.25)
+        lab_p = QLabel(tr("zone.power"))
+        self.zone_power = QDoubleSpinBox()
+        self.zone_power.setRange(0, 100000)
+        self.zone_power.setDecimals(3)
+        self.zone_power.setSingleStep(0.05)
+        lab_c = QLabel(tr("zone.artefacts"))
+        self.zone_count = QSpinBox()
+        self.zone_count.setRange(0, 1000)
+        for r_, (lb, wd) in enumerate(((lab, self.zone_size), (lab_p, self.zone_power), (lab_c, self.zone_count)), 6):
+            wd.setKeyboardTracking(False)
+            wd.valueChanged.connect(self._zone_edit)
+            g.addWidget(lb, r_, 0)
+            g.addWidget(wd, r_, 1, 1, 3)
+            self.zone_rows.append((lb, wd))
+        # CS / CoP anomaly zone: its layers and what is in it
+        self.az_label = QLabel(tr("az.layer"))
+        self.az_layer = QComboBox()
+        self.az_layer.currentIndexChanged.connect(self._az_layer_changed)
+        g.addWidget(self.az_label, 9, 0)
+        g.addWidget(self.az_layer, 9, 1, 1, 3)
+        self.az_info = QLabel("")
+        self.az_info.setWordWrap(True)
+        self.az_info.setStyleSheet("color: #aab4be;")
+        g.addWidget(self.az_info, 10, 0, 1, 4)
+        # spawn objects: section, name (placed ones), story id, custom data
+        self.sp_rows = []
+        self.sp_section = QLabel("")
+        self.sp_section.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.sp_name = QLineEdit()
+        self.sp_name.editingFinished.connect(self._sp_name_edit)
+        self.sp_story = QLineEdit()
+        self.sp_story.setPlaceholderText(tr("sp.no_story"))
+        self.sp_story.editingFinished.connect(self._sp_story_edit)
+        self.sp_custom = QPushButton(tr("sp.custom_edit"))
+        self.sp_custom.clicked.connect(self._sp_custom_edit)
+        for r_, (lab_, wd_) in enumerate(((tr("sp.section"), self.sp_section), (tr("sp.name"), self.sp_name),
+                                          (tr("sp.story"), self.sp_story)), 11):
+            lb_ = QLabel(lab_)
+            g.addWidget(lb_, r_, 0)
+            if wd_ is self.sp_story:
+                g.addWidget(wd_, r_, 1, 1, 2)
+                g.addWidget(self.sp_custom, r_, 3)
+            else:
+                g.addWidget(wd_, r_, 1, 1, 3)
+            self.sp_rows.append((lb_, wd_))
+        self.spawn_info = None      # callback: instance -> {section, custom, story, placed, story_ok} or None
+        # lamps: colour, brightness, range, whether they light the static geometry (baked by the build)
+        self.lt_rows = []
+        self.lt_color = QPushButton("")
+        self.lt_color.clicked.connect(self._lt_color_edit)
+        self.lt_bright = QDoubleSpinBox()
+        self.lt_bright.setRange(0, 100)
+        self.lt_bright.setDecimals(2)
+        self.lt_bright.setSingleStep(0.1)
+        self.lt_range = QDoubleSpinBox()
+        self.lt_range.setRange(0.1, 500)
+        self.lt_range.setDecimals(1)
+        self.lt_range.setSuffix(" m")
+        from PyQt6.QtWidgets import QCheckBox
+        self.lt_static = QCheckBox(tr("lt.static"))
+        self.lt_static.setToolTip(tr("lt.static_tip"))
+        for wd_ in (self.lt_bright, self.lt_range):
+            wd_.setKeyboardTracking(False)
+            wd_.valueChanged.connect(self._lt_edit)
+        self.lt_static.toggled.connect(self._lt_edit)
+        lb_c, lb_r = QLabel(tr("lt.color")), QLabel(tr("lt.range"))
+        g.addWidget(lb_c, 11, 0)
+        g.addWidget(self.lt_color, 11, 1)
+        g.addWidget(self.lt_bright, 11, 2, 1, 2)
+        g.addWidget(lb_r, 12, 0)
+        g.addWidget(self.lt_range, 12, 1, 1, 3)
+        g.addWidget(self.lt_static, 13, 0, 1, 4)
+        self.lt_rows = [lb_c, self.lt_color, self.lt_bright, lb_r, self.lt_range, self.lt_static]
+        # sectors: a static object's sector; a portal's two sectors
+        self.sec_label = QLabel(tr("sec.sector"))
+        self.sec_combo = QComboBox()
+        self.sec_combo.currentIndexChanged.connect(lambda _i: self._sec_changed("sector"))
+        self.pf_label, self.pb_label = QLabel(tr("sec.front")), QLabel(tr("sec.back"))
+        self.pf_combo, self.pb_combo = QComboBox(), QComboBox()
+        self.pf_combo.currentIndexChanged.connect(lambda _i: self._sec_changed("front"))
+        self.pb_combo.currentIndexChanged.connect(lambda _i: self._sec_changed("back"))
+        g.addWidget(self.sec_label, 11, 0)
+        g.addWidget(self.sec_combo, 11, 1, 1, 3)
+        g.addWidget(self.pf_label, 12, 0)
+        g.addWidget(self.pf_combo, 12, 1, 1, 3)
+        g.addWidget(self.pb_label, 13, 0)
+        g.addWidget(self.pb_combo, 13, 1, 1, 3)
+        self.sec_rows = [self.sec_label, self.sec_combo]
+        self.portal_rows = [self.pf_label, self.pf_combo, self.pb_label, self.pb_combo]
         bar = QHBoxLayout()
         self.ins_reset = QPushButton(tr("sel.reset"))
         self.ins_reset.clicked.connect(self.reset_selected)
         self.ins_undo = QPushButton(tr("sel.undo"))
+        self.ins_undo.setToolTip("Ctrl+Z")
         self.ins_undo.clicked.connect(self.undo_last)
+        self.ins_redo = QPushButton(tr("sel.redo"))
+        self.ins_redo.setToolTip("Ctrl+Y")
+        self.ins_redo.clicked.connect(self.redo_last)
         bar.addWidget(self.ins_reset)
         bar.addWidget(self.ins_undo)
+        bar.addWidget(self.ins_redo)
         bar.addStretch(1)
-        g.addLayout(bar, 5, 0, 1, 4)
+        g.addLayout(bar, 14, 0, 1, 4)
         self.ins_help = QLabel(tr("sel.keys"))
         self.ins_help.setWordWrap(True)
         self.ins_help.setStyleSheet("color: #aab4be;")
-        g.addWidget(self.ins_help, 6, 0, 1, 4)
+        g.addWidget(self.ins_help, 15, 0, 1, 4)
         for x in w.findChildren(QWidget):
-            if not isinstance(x, QDoubleSpinBox):
+            if not isinstance(x, (QDoubleSpinBox, QSpinBox)):
                 x.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         w.hide()
         self._filling = False
@@ -401,9 +568,105 @@ class GLView(QOpenGLWidget):
             self.ins_spin["pos", c].setValue(float(pos[c]))
             self.ins_spin["rot", c].setValue(math.degrees(hpb[c]))
             self.ins_spin["scale", c].setValue(float(sc_[c]))
-            self.ins_spin["scale", c].setEnabled(I.get("kind") != "spawn" and not I.get("marker"))
+            self.ins_spin["scale", c].setEnabled(I.get("kind") != "spawn" and (not I.get("marker") or I.get("marker") == "portal"))
+        z = I.get("zone") and I.get("shapes")
+        zp = I.get("zone_props") or {}
+        ze = I.get("zone_edit") or {}
+        for (lb, wd), show in zip(self.zone_rows, (bool(z), bool(z) and "power" in zp, bool(z) and "count" in zp)):
+            lb.setVisible(show)
+            wd.setVisible(show)
+        if z:
+            sh0 = I["shapes"][0]
+            s_ = ze.get("scale", 1.0)
+            if sh0[0] == "sphere":
+                self.zone_size.setSuffix(" m")
+                self.zone_size.setValue(float(sh0[2]) * s_)
+            else:
+                self.zone_size.setSuffix(" ×")
+                self.zone_size.setValue(s_)
+            if "power" in zp:
+                self.zone_power.setValue(float(ze.get("power", zp["power"])))
+            if "count" in zp:
+                self.zone_count.setValue(int(ze.get("count", zp["count"])))
+        types = self.zone_types(I) if (z and self.zone_types and I.get("zone") not in ("anomal_zone", "restrictor")) else []
+        self.zone_type_label.setVisible(len(types) > 1)
+        self.zone_type.setVisible(len(types) > 1)
+        if len(types) > 1:
+            self.zone_type.clear()
+            cur = ze.get("section") or I.get("group", "")
+            for lab_, sec in types:
+                self.zone_type.addItem(lab_ if lab_ == sec else f"{lab_}  ({sec})", sec)
+            i_ = self.zone_type.findData(cur)
+            if i_ < 0:
+                self.zone_type.addItem(cur, cur)
+                i_ = self.zone_type.count() - 1
+            self.zone_type.setCurrentIndex(i_)
+        info = self.spawn_info(I) if self.spawn_info else None
+        for lb_, wd_ in self.sp_rows:
+            lb_.setVisible(info is not None)
+            wd_.setVisible(info is not None)
+        self.sp_custom.setVisible(info is not None)
+        if info is not None:
+            self.sp_section.setText(info.get("section") or "")
+            self.sp_name.setText(I.get("name", ""))
+            self.sp_name.setReadOnly(not info.get("placed"))
+            self.sp_name.setToolTip("" if info.get("placed") else tr("sp.name_fixed"))
+            self.sp_story.setText("" if info.get("story") is None else str(info["story"]))
+            self.sp_story.setEnabled(bool(info.get("story_ok")))
+            cd = info.get("custom")
+            self.sp_custom.setEnabled(cd is not None)
+            n_ = len([x for x in (cd or "").split("\n") if x.strip()])
+            self.sp_custom.setText(tr("sp.custom_n", n=n_) if n_ else tr("sp.custom_edit"))
+            self.sp_custom.setToolTip((cd or "")[:600])
+        secs = self.sector_names()
+        cur_sec = I.get("sector_edit") or ((I.get("sectors") or [None])[0] if len(I.get("sectors") or []) == 1 else None)
+        show_sec = I.get("kind") == "sdk" and not I.get("marker") and bool(I.get("sectors"))
+        for w_ in self.sec_rows:
+            w_.setVisible(show_sec)
+        if show_sec:
+            self._fill_sec_combo(self.sec_combo, secs, cur_sec, many=len(I.get("sectors") or []) > 1 and not I.get("sector_edit"))
+        pt = I.get("portal") if I.get("marker") == "portal" else None
+        for w_ in self.portal_rows:
+            w_.setVisible(pt is not None)
+        if pt is not None:
+            self._fill_sec_combo(self.pf_combo, secs, pt["front"])
+            self._fill_sec_combo(self.pb_combo, secs, pt["back"])
+        lt = I.get("light") if I.get("marker") == "light" and I.get("kind") == "sdk" else None
+        for w_ in self.lt_rows:
+            w_.setVisible(lt is not None)
+        if lt is not None:
+            le = I.get("light_edit") or {}
+            col = le.get("color", lt.get("color") or "1,1,1")
+            self._set_lt_swatch(col)
+            try:
+                self.lt_bright.setValue(float(le.get("brightness", lt.get("brightness") or 1)))
+                self.lt_range.setValue(float(le.get("range", lt.get("range") or 8)))
+            except ValueError:
+                pass
+            fl = int(lt.get("light_flags") or 2)
+            on = bool(fl & 1) or (fl == 2 and (lt.get("suu_static") or "on") != "off")
+            self.lt_static.setChecked(le.get("static", on))
+        az = I.get("az")
+        for w_ in (self.az_label, self.az_layer, self.az_info):
+            w_.setVisible(bool(az))
+        if az:
+            self.az_layer.clear()
+            self.az_layer.addItem(tr("az.all"), None)
+            for L in az.get("layers") or []:
+                self.az_layer.addItem(tr("az.layer_n", n=L["name"].split("_")[-1], m=len(L["mines"])), L["name"])
+            self.az_layer.setEnabled(bool(az.get("layers")))
+            members = self.az_members(I, None)
+            n_ways = sum(1 for k in members if self.instance(k).get("marker") == "way")
+            txt = tr("az.info", a=len(members) - n_ways, w=len({self.instance(k).get("group") for k in members
+                                                                 if self.instance(k).get("marker") == "way"}),
+                     arts=", ".join(az.get("artefacts") or []) or "—")
+            if az.get("cfg"):
+                txt += "\n" + az["cfg"] + (" — " + tr("az.missing") if az.get("missing") else "")
+            self.az_info.setText(txt)
         self._filling = False
         title, sub = self.describe(I)
+        if self.sel_extra:
+            title = tr("sel.more", n=len(self.sel_extra) + 1) + "  " + title
         fm = self.ins_title.fontMetrics()
         room = (max(self.inspector.width(), 200) if getattr(self, "_docked", False) else INSPECTOR_W) - 20
         self.ins_title.setText(fm.elidedText(title, Qt.TextElideMode.ElideRight, room))
@@ -429,6 +692,394 @@ class GLView(QOpenGLWidget):
             return f"{I.get('name', '')} · {I.get('section', '')}", (I.get("visual") or "").replace("\\", "/")
         tex = ", ".join(t.replace("\\", "/") for t in I.get("textures", [])[:3])
         return tr("sel.prop", n=I["id"], m=I.get("model", 0), c=I.get("copies", 1)), tex
+
+    def sector_names(self):
+        """The scene's sectors (from its objects and portals, and made here), in number order."""
+        out = set()
+        for J in self.instances():
+            out.update(J.get("sectors") or ())
+            if J.get("sector_edit"):
+                out.add(J["sector_edit"])
+            if J.get("portal"):
+                out.update((J["portal"]["front"], J["portal"]["back"]))
+        out.update(getattr(self, "new_sectors", ()))
+        out.discard("")
+
+        def key(n):
+            t = n.rsplit("_", 1)[-1]
+            return (0, int(t), n) if t.isdigit() else (1, 0, n)
+        return sorted(out, key=key)
+
+    def _fill_sec_combo(self, combo, secs, cur, many=False):
+        combo.blockSignals(True)
+        combo.clear()
+        if many:
+            combo.addItem(tr("sec.many"), None)
+        for nm in secs:
+            combo.addItem(nm, nm)
+        combo.addItem(tr("sec.new"), "__new__")
+        i = combo.findData(cur) if cur is not None else 0
+        combo.setCurrentIndex(max(i, 0))
+        combo.blockSignals(False)
+
+    def _sec_changed(self, which):
+        I = self.instance()
+        if I is None or self._filling:
+            return
+        combo = {"sector": self.sec_combo, "front": self.pf_combo, "back": self.pb_combo}[which]
+        val = combo.currentData()
+        if val is None:
+            return
+        if val == "__new__":                       # a sector of its own: the next number
+            nums = [int(n.rsplit("_", 1)[-1]) for n in self.sector_names() if n.rsplit("_", 1)[-1].isdigit()]
+            val = f"sector_{max(nums + [-1]) + 1}"
+            self.new_sectors = list(getattr(self, "new_sectors", [])) + [val]
+        if which == "sector":
+            if val == I.get("sector_edit") or (not I.get("sector_edit") and I.get("sectors") == [val]):
+                return
+            for k_ in self.selected():               # the whole selection goes to that sector (a house)
+                J = self.instance(k_)
+                if J is not None and J.get("kind") == "sdk" and not J.get("marker") and J.get("sectors"):
+                    J["sector_edit"] = val
+                    self.edited.add(k_)
+        else:
+            if I["portal"][which] == val:
+                return
+            I["portal"][which] = val
+            self.edited.add(self.sel)
+        self.update_export_btn()
+        self.sceneEdited.emit()
+        self._fill_inspector()
+
+    # ---- terrain and grass brush
+    def _build_brush_panel(self):
+        from PyQt6.QtWidgets import QFrame, QHBoxLayout as _HB
+        from ..core import terrain_edit
+        self.brush_panel = QFrame(self)
+        self.brush_panel.setStyleSheet("QFrame { background: rgba(24, 28, 32, 220); border-radius: 4px; } "
+                                       "QLabel { color: #e8ecf0; }")
+        lay = _HB(self.brush_panel)
+        lay.setContentsMargins(8, 4, 8, 4)
+        self.br_mode = QComboBox()
+        for m in terrain_edit.MODES:
+            self.br_mode.addItem(tr("br." + m), m)
+        self.br_r = QDoubleSpinBox()
+        self.br_r.setRange(0.5, 200)
+        self.br_r.setValue(6.0)
+        self.br_r.setSuffix(" m")
+        self.br_s = QDoubleSpinBox()
+        self.br_s.setRange(0.01, 5.0)
+        self.br_s.setSingleStep(0.05)
+        self.br_s.setValue(0.25)
+        self.br_model = QComboBox()
+        close = QPushButton("×")
+        close.setFixedWidth(24)
+        close.clicked.connect(lambda: self.set_brush(None))
+        for w_ in (QLabel(tr("br.brush")), self.br_mode, QLabel(tr("br.radius")), self.br_r, QLabel(tr("br.strength")),
+                   self.br_s, self.br_model, close):
+            lay.addWidget(w_)
+        for w_ in (self.br_mode, self.br_model):
+            w_.currentIndexChanged.connect(self._brush_from_panel)
+        for w_ in (self.br_r, self.br_s):
+            w_.valueChanged.connect(self._brush_from_panel)
+        self.brush_panel.hide()
+
+    def set_brush(self, on, models=()):
+        """The brush on (models: the grass models to plant, [(label, id)]) or off."""
+        if not hasattr(self, "brush_panel"):
+            return
+        if on:
+            self.br_model.blockSignals(True)
+            self.br_model.clear()
+            for lab, i in models:
+                self.br_model.addItem(lab, i)
+            self.br_model.blockSignals(False)
+            self.brush = {}
+            self._brush_from_panel()
+            self.brush_panel.adjustSize()
+            self.brush_panel.move(10, 64)
+            self.brush_panel.show()
+            self.brush_panel.raise_()
+            self.setMouseTracking(True)
+        else:
+            self.brush = None
+            self.brush_panel.hide()
+            self._brush_at = None
+        self.update()
+
+    def _brush_from_panel(self, *_a):
+        if self.brush is None:
+            return
+        self.brush = {"mode": self.br_mode.currentData(), "r": self.br_r.value(), "s": self.br_s.value(),
+                      "model": self.br_model.currentData() or 0}
+        self.br_model.setVisible(self.brush["mode"] == "grass_paint")
+        self.brush_panel.adjustSize()
+
+    def _brush_dab(self, x, y, first=False):
+        """One touch of the brush where the mouse is."""
+        hit = self._terrain_hit(x, y)
+        if hit is None:
+            return
+        at = hit
+        self._brush_at = at
+        b = self.brush
+        if first:
+            self._paint = {"y": float(at[1]), "t": 0.0, "touched": set()}
+        now = time.time()
+        if not first and now - self._paint["t"] < 0.05:
+            return
+        self._paint["t"] = now
+        st = {"mode": b["mode"], "at": [float(v) for v in at], "r": float(b["r"]),
+              "s": float(b["s"]) * (0.25 if b["mode"] in ("raise", "lower") else 0.3), "y": self._paint["y"],
+              "model": int(b.get("model") or 0)}
+        if b["mode"].startswith("grass"):
+            st["s"] = float(b["s"])
+            self.grass_strokes.append(st)
+            self._paint["touched"].add("grass")
+            return
+        from ..core import terrain_edit
+        V = self._scene["v"]
+        for k, I in enumerate(self.instances()):
+            if I.get("kind") != "sdk" or I.get("marker") or "terrain" not in str(I.get("visual", "")).lower():
+                continue
+            M = np.asarray(I["matrix"], np.float64)
+            Ri = np.linalg.inv(M[:3, :3])
+            touched = False
+            if "_terrain0" not in I:                  # before the first touch: what undo goes back to
+                I["_terrain0"] = [part["pos0"].copy() for part in I["parts"]]
+            for part in I["parts"]:
+                a, n = part["v0"], part["count"]
+                P = V["p"][a:a + n].astype(np.float64)
+                d = np.hypot(P[:, 0] - at[0], P[:, 2] - at[2])
+                near = np.nonzero(d < st["r"])[0]
+                if not len(near):
+                    continue
+                P2 = terrain_edit.apply_strokes(P[near], [st])
+                V["p"][a + near] = P2.astype(np.float32)
+                part["pos0"][near] = ((P2 - M[3, :3]) @ Ri).astype(np.float32)
+                lo, hi = int(near.min()), int(near.max()) + 1
+                self._appends.append(("v", a + lo, a + hi))
+                touched = True
+            if touched:
+                I.setdefault("sculpt", []).append(st)
+                self.edited.add(k)
+                self._tris.pop(k, None)
+                self._paint["touched"].add(k)
+        self.update()
+
+    def _terrain_ids(self):
+        t = getattr(self, "_terrain_cache", None)
+        if t is None or t[0] != len(self.instances()):
+            ids = [k for k, I in enumerate(self.instances()) if I.get("kind") == "sdk" and not I.get("marker")
+                   and "terrain" in str(I.get("visual", "")).lower()]
+            t = self._terrain_cache = (len(self.instances()), np.array(ids, np.int32))
+        return t[1]
+
+    def _terrain_hit(self, x, y):
+        """Where the mouse ray meets the terrain (the brush works on the ground, not on the houses over it)."""
+        if self._scene is None:
+            return None
+        o, d = self.ray(x, y)
+        ids = self._terrain_ids()
+        r = sc.pick(self._scene, o, d, max_t=float(np.linalg.norm(d)), only=ids) if len(ids) else None
+        if r is None:
+            hit = self.pick_at(x, y)
+            return np.asarray(hit[1], np.float64) if hit is not None else None
+        return o + d / np.linalg.norm(d) * r[0]
+
+    def _paint_brush(self, qp, i):
+        at = getattr(self, "_brush_at", None)
+        if self.brush is None or at is None:
+            return
+        r = self.brush["r"]
+        pts = [self.project(np.array([at[0] + r * math.cos(t), at[1], at[2] + r * math.sin(t)]), i)
+               for t in np.linspace(0, 2 * math.pi, 41)]
+        if any(p_ is None for p_ in pts):
+            return
+        col = QColor(120, 230, 120) if self.brush["mode"].startswith("grass") else QColor(255, 200, 80)
+        qp.setPen(QPen(col, 2))
+        qp.setBrush(Qt.BrushStyle.NoBrush)
+        qp.drawPolyline(QPolygonF(pts))
+
+    def _set_lt_swatch(self, col):
+        try:
+            c = [max(0.0, float(x)) for x in col.split(",")][:3]
+        except ValueError:
+            c = [1.0, 1.0, 1.0]
+        m = max(c + [1.0])
+        rgb = [int(255 * x / m) for x in c]
+        self.lt_color.setText(" ".join(f"{x:.2f}" for x in c))
+        self.lt_color.setStyleSheet(f"background: rgb({rgb[0]},{rgb[1]},{rgb[2]}); color: "
+                                    f"{'black' if sum(rgb) > 380 else 'white'};")
+
+    def _lt_set(self, key, value):
+        I = self.instance()
+        if I is None or self._filling:
+            return
+        I.setdefault("light_edit", {})[key] = value
+        self.edited.add(self.sel)
+        self.update_export_btn()
+        self.sceneEdited.emit()
+
+    def _lt_edit(self, _v=None):
+        I = self.instance()
+        if I is None or self._filling or I.get("marker") != "light":
+            return
+        self._lt_set("brightness", f"{self.lt_bright.value():f}")
+        self._lt_set("range", f"{self.lt_range.value():f}")
+        J = self.instance(I.get("range_id")) if I.get("range_id") is not None else None
+        if J is not None and abs(J.get("zone_r", 0) - self.lt_range.value()) > 1e-6:
+            J["zone_r"] = self.lt_range.value()
+            self.set_matrix(self.sel, I["matrix"], record=False)
+        self._lt_set("static", self.lt_static.isChecked())
+
+    def _lt_color_edit(self):
+        I = self.instance()
+        if I is None or I.get("marker") != "light":
+            return
+        from PyQt6.QtWidgets import QColorDialog
+        cur = (I.get("light_edit") or {}).get("color", (I.get("light") or {}).get("color") or "1,1,1")
+        try:
+            c = [max(0.0, float(x)) for x in cur.split(",")][:3]
+        except ValueError:
+            c = [1.0, 1.0, 1.0]
+        m = max(c + [1.0])
+        q = QColorDialog.getColor(QColor(*[int(255 * x / m) for x in c]), self, tr("lt.color"))
+        if not q.isValid():
+            return
+        new = f"{q.redF() * m:f},{q.greenF() * m:f},{q.blueF() * m:f},1.000000"   # its strength kept
+        self._lt_set("color", new)
+        self._set_lt_swatch(new)
+
+    def _sp_changed(self, key, value):
+        I = self.instance()
+        if I is None:
+            return
+        se = I.setdefault("spawn_edit", {})
+        se[key] = value
+        if I.get("placed") and key == "custom":
+            I["placed"]["custom"] = value
+        self.edited.add(self.sel)
+        self.update_export_btn()
+        self.sceneEdited.emit()
+
+    def _sp_name_edit(self):
+        I = self.instance()
+        if I is None or self._filling or not I.get("placed"):
+            return
+        new = self.sp_name.text().strip().replace(" ", "_")
+        if not new or new == I.get("name"):
+            self.sp_name.setText(I.get("name", ""))
+            return
+        if any(J.get("name") == new for J in self.instances() if J is not I):
+            self.sp_name.setText(I.get("name", ""))
+            self.sp_name.setToolTip(tr("sp.name_taken"))
+            return
+        I["name"] = new
+        I["placed"]["name"] = new
+        self.edited.add(self.sel)
+        self.sceneEdited.emit()
+        self.placedChanged.emit()
+
+    def _sp_story_edit(self):
+        I = self.instance()
+        if I is None or self._filling:
+            return
+        t = self.sp_story.text().strip()
+        try:
+            v = int(t) if t else None
+        except ValueError:
+            info = self.spawn_info(I) if self.spawn_info else None
+            self.sp_story.setText("" if not info or info.get("story") is None else str(info["story"]))
+            return
+        v = None if v is not None and v < 0 else v
+        info = self.spawn_info(I) if self.spawn_info else None
+        if info is not None and info.get("story") == v:
+            return
+        self._sp_changed("story", v)
+
+    def _sp_custom_edit(self):
+        I = self.instance()
+        info = self.spawn_info(I) if (I is not None and self.spawn_info) else None
+        if info is None or info.get("custom") is None:
+            return
+        from PyQt6.QtWidgets import QDialog, QDialogButtonBox, QPlainTextEdit, QVBoxLayout
+        d = QDialog(self)
+        d.setWindowTitle(tr("sp.custom_title", n=I.get("name", "")))
+        lay = QVBoxLayout(d)
+        ed_ = QPlainTextEdit(info["custom"])
+        f = QFont("Consolas")
+        f.setStyleHint(QFont.StyleHint.Monospace)
+        ed_.setFont(f)
+        ed_.setMinimumSize(560, 360)
+        lay.addWidget(ed_)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(d.accept)
+        bb.rejected.connect(d.reject)
+        lay.addWidget(bb)
+        if not d.exec():
+            return
+        txt = ed_.toPlainText().replace("\r\n", "\n")
+        if txt != info["custom"]:
+            self._sp_changed("custom", txt)
+            if I.get("zone") == "anomal_zone":         # its layers and members follow
+                from ..core import anomal_zone
+                I["custom"] = txt
+                I["az"] = anomal_zone.load(txt, lambda rel: None) if "cfg" not in txt else I.get("az")
+                self._set_group_layer(None)
+            self._fill_inspector()
+
+    def _az_layer_changed(self, _i):
+        if self._filling:
+            return
+        self._set_group_layer(self.az_layer.currentData())
+
+    def _zone_type_changed(self, _i):
+        """Another anomaly of the same server class: the packet keeps its fields, the section (and colour) change."""
+        I = self.instance()
+        if I is None or self._filling or not I.get("shapes"):
+            return
+        sec = self.zone_type.currentData()
+        ze = I.setdefault("zone_edit", {})
+        if not sec or sec == (ze.get("section") or I.get("group")):
+            return
+        ze.setdefault("section0", I.get("group", ""))
+        ze["section"] = sec
+        if sec == ze["section0"]:
+            ze.pop("section")
+        from ..core import zones
+        kind = zones.kind_of(sec, "")
+        I["group"] = sec
+        if kind != I.get("zone"):
+            I["zone"] = kind
+            pv, nv, fv = zones.shape_mesh(I["shapes"])
+            self.replace_meshes(self.sel, [{"pos": pv, "nor": nv, "uv": np.zeros((len(pv), 2), np.float32),
+                                            "idx": fv, "texture": "", "shader": "$zone:" + kind}])
+        self.edited.add(self.sel)
+        self.update_export_btn()
+        self.sceneEdited.emit()
+
+    def _zone_edit(self, _v=None):
+        """Size, power or artefact count of the selected zone changed in the inspector."""
+        I = self.instance()
+        if I is None or self._filling or not I.get("shapes"):
+            return
+        ze = I.setdefault("zone_edit", {})
+        sh0 = I["shapes"][0]
+        s_ = self.zone_size.value() / float(sh0[2]) if sh0[0] == "sphere" and sh0[2] > 0 else self.zone_size.value()
+        zp = I.get("zone_props") or {}
+        changed = abs(s_ - ze.get("scale", 1.0)) > 1e-6
+        ze["scale"] = s_
+        if "power" in zp:
+            ze["power"] = self.zone_power.value()
+        if "count" in zp:
+            ze["count"] = self.zone_count.value()
+        if changed:                              # the shape drawn bigger or smaller: a uniform scale of the object
+            pos, hpb, _sc = decompose(I["matrix"])
+            self.set_matrix(self.sel, compose(pos, hpb, [s_] * 3), record=False)
+        self.edited.add(self.sel)
+        self.update_export_btn()
+        self.sceneEdited.emit()
 
     def _spin_edit(self, _v=None):
         I = self.instance()
@@ -491,7 +1142,7 @@ class GLView(QOpenGLWidget):
         for w in self.edit_widgets:
             w.setVisible(mode == "fly")
         self.source_btn.hide()
-        self.rc_btn.setVisible(mode == "fly" and bool(prep.get("instances")))
+        self.rc_box.setVisible(mode == "fly" and bool(prep.get("instances")))
         for k in list(self.overlays):
             self._drop_overlay(k)
         self.overlays = {}
@@ -500,7 +1151,11 @@ class GLView(QOpenGLWidget):
             self.view_actions[k].setChecked(False)
             self.view_actions[k].blockSignals(False)
             self.show_overlay[k] = False
-        self.sel, self._op, self.undo, self.edited, self._tris, self._upd = None, None, [], set(), {}, set()
+        from .history import TouchSet
+        self.history.reset()
+        self.sel, self._op, self.undo, self.edited, self._tris, self._upd = None, None, [], TouchSet(self.history.touch), {}, set()
+        self.sel_extra = set()
+        self.set_brush(None)
         self._appends = []
         self._source_current = "compiled"
         self._has_twin = False
@@ -550,6 +1205,25 @@ class GLView(QOpenGLWidget):
             if b is not None:
                 b.destroy()
         self._vbo = self._ibo = None
+
+    def _split_box(self, main, menu):
+        """A button and its menu as one block: [ main | ▾ ] with a thin line between - the two halves cannot be
+        mistaken for each other. -> (the block, the arrow button)"""
+        arrow = QToolButton()
+        arrow.setText("▾")
+        arrow.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        arrow.setMenu(menu)
+        box = QWidget()
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        sep = QWidget()
+        sep.setFixedWidth(1)
+        sep.setStyleSheet("background:rgba(232,236,240,90);")
+        lay.addWidget(main)
+        lay.addWidget(sep)
+        lay.addWidget(arrow)
+        return box, arrow
 
     def view_state(self):
         """What a save keeps of this view: cameras, windows, zoom, speed, sky, switches (JSON-friendly)."""
@@ -851,7 +1525,7 @@ class GLView(QOpenGLWidget):
         self.views_n = max(1, min(4, int(n)))
         self.act = min(self.act, self.views_n - 1)
         self.layout_btn.setText(tr("view.layout", n=self.views_n) + " ▾")
-        self.setMouseTracking(self.views_n > 1)    # the cursor changes over the view borders
+        self.setMouseTracking(True)    # the cursor changes over the view borders; the cube lights up under it
         self.update()
 
     def _set_gizmo(self, key):
@@ -1012,9 +1686,21 @@ class GLView(QOpenGLWidget):
         blending = False
         plain = not self.textured or self.wire
         bound = [None] * 7
+        tinted = False
         for b in self._gpu:
             if b["grass"] and (not self.grass or (b["tex"][0] in self._tex and self._tex[b["tex"][0]] is None)):
                 continue   # grass whose texture is missing would be white blobs
+            if b.get("tint") is not None:
+                if b.get("zkind") == "lamp":
+                    if not self.lamps_on:
+                        continue
+                elif b.get("zkind") == "portal":
+                    if not self.portals_on:
+                        continue
+                elif b["tint"][1] < 0.1 and not self.restrictors_on:
+                    continue           # restrictors, smart terrains: only when asked for
+                if b["tint"][1] >= 0.1 and not self.zones_on:
+                    continue
             if vis is not None:
                 sel = (near if b["grass"] else vis)[b["cells"]]
                 if not sel.any():
@@ -1036,7 +1722,16 @@ class GLView(QOpenGLWidget):
                 dmode = 0
             self._u("u_has_tex", 1.0 if tex else 0.0)
             self._u("u_aref", 0.5 if (b["kind"] == 1 and tex) else 0.0)
-            self._u("u_alpha", 1.0 if (b["kind"] == 2 and tex) else (0.35 if b["kind"] == 2 else 0.0))
+            tint = b.get("tint")
+            if tint is not None:                 # a zone: its kind's colour, see-through, lit by its shape
+                p.setUniformValue(self._loc["u_color"], QVector3D(*tint[0]))
+                self._u("u_alpha", float(tint[1]))
+                tinted = True
+            else:
+                if tinted:
+                    p.setUniformValue(self._loc["u_color"], QVector3D(*grey))
+                    tinted = False
+                self._u("u_alpha", 1.0 if (b["kind"] == 2 and tex) else (0.22 if b["kind"] == 2 else 0.0))
             self._u("u_lit", 1.0 if (b["lit"] and self.lighting and not self.wire) else 0.0)
             self._u("u_dmode", float(dmode))
             self._u("u_dscale", b["dscale"])
@@ -1382,15 +2077,111 @@ void main() {
         inst = self.instances()
         return inst[k] if k is not None and 0 <= k < len(inst) else None
 
-    def select(self, k):
+    def selected(self):
+        """The active instance first, then the others selected with it."""
+        return ([self.sel] if self.sel is not None else []) + sorted(k for k in self.sel_extra if k != self.sel)
+
+    def select(self, k, add=False):
+        """k becomes the active selection; add (Ctrl / Shift + click): the others stay selected, and a click on one
+        already selected takes it out."""
         if k is not None and self.instance(k) is None:
             k = None
+        if add and k is not None and self.sel is not None:
+            if k == self.sel or k in self.sel_extra:          # out of the selection
+                self.sel_extra.discard(k)
+                if k == self.sel:
+                    nxt = min(self.sel_extra) if self.sel_extra else None
+                    self.sel_extra.discard(nxt)
+                    self.sel = None
+                    self.select_keep(nxt)
+                    return
+                self._hl_dirty = True
+                self._fill_inspector()
+                self.update()
+                return
+            self.sel_extra.add(self.sel)
+            self.sel_extra.discard(k)
+            self.select_keep(k)
+            return
+        if self.sel_extra:
+            self.sel_extra = set()
+            self._hl_dirty = True
+            if k == self.sel:
+                self._fill_inspector()
+                self.update()
+                return
+        if k == self.sel:
+            return
+        self.select_keep(k)
+
+    def select_keep(self, k):
+        """k active, the other selected ones kept."""
         if k == self.sel:
             return
         self.sel = k
+        self._set_group_layer(None)
         self._hl_dirty = True
         self._fill_inspector()
         self.selectionChanged.emit(self.instance())
+        self.update()
+
+    def _by_name(self):
+        m = getattr(self, "_name_index", None)
+        if m is None or m[0] != len(self.instances()):
+            idx = {}
+            for k, I in enumerate(self.instances()):
+                idx.setdefault(I.get("name", ""), []).append(k)
+            m = self._name_index = (len(self.instances()), idx)
+        return m[1]
+
+    def az_members(self, I, layer=None):
+        """An anomaly zone's anomalies, fields and artefact way points (instance ids), of one layer or of all."""
+        az = I.get("az") or {}
+        names, ways = set(), set()
+        layers = az.get("layers") or []
+        for L in layers:
+            if layer is None or L["name"] == layer:
+                names |= set(L["mines"]) | set(L["fields"])
+                ways |= set(L["ways"])
+        if not layers:                           # CS: the anomalies inside it
+            ways |= set(az.get("ways", []))
+            c, r = I["matrix"][3, :3], I.get("zone_r", 0.0)
+            for k, J in enumerate(self.instances()):
+                if J is not I and J.get("zone") not in (None, "restrictor", "anomal_zone") and \
+                        np.linalg.norm(J["matrix"][3, :3] - c) <= r:
+                    names.add(J.get("name", ""))
+        by = self._by_name()
+        out = {k for n in names for k in by.get(n, [])}
+        for k, J in enumerate(self.instances()):
+            if J.get("marker") == "way" and J.get("group") in ways:
+                out.add(k)
+        return out
+
+    def _set_group_layer(self, layer):
+        """The selected anomaly zone's members lit (layer None: all layers); with one layer, the other layers'
+        anomalies are hidden until the selection changes."""
+        hid = getattr(self, "_az_hidden", [])
+        if hid:
+            self.set_hidden(hid, False)
+            self._az_hidden = []
+        I = self.instance()
+        if I is not None and I.get("range_id") is not None and not I.get("az"):     # a lamp: its range
+            self.group = {I["range_id"]}
+            self._hl_dirty = True
+            return
+        if I is None or not I.get("az"):
+            if self.group:
+                self.group = set()
+                self._hl_dirty = True
+            return
+        self.group = self.az_members(I, layer)
+        if layer is not None:
+            others = self.az_members(I, None) - self.group
+            others = [k for k in others if not self.instance(k).get("hidden")]
+            if others:
+                self.set_hidden(others, True)
+                self._az_hidden = others
+        self._hl_dirty = True
         self.update()
 
     def _tris_of(self, k):
@@ -1404,6 +2195,14 @@ void main() {
         I = self.instance(k)
         if I is None:
             return
+        if I.get("range_id") is not None:                 # a lamp's range sphere goes with it
+            J = self.instance(I["range_id"])
+            if J is not None:
+                r_ = float(J.get("zone_r", 1.0))
+                M2 = np.eye(4)
+                M2[:3, :3] *= r_
+                M2[3, :3] = np.asarray(M, np.float64)[3, :3]
+                self.set_matrix(I["range_id"], M2, record=False)
         I["matrix"] = np.array(M, np.float64)
         sc_ = self._scene
         V = sc_["v"]
@@ -1479,7 +2278,11 @@ void main() {
                 if sc.HIDE_RE.search(tag):
                     continue
                 kind = 2 if sc.BLEND_RE.search(tag) else 1 if sc.AREF_RE.search(tag) else 0
-                batches.append({"tex": [sc._fix(m.get("texture")), "", "", "", "", "", ""], "kind": kind, "lit": False,
+                tint = None
+                if (m.get("shader") or "").startswith("$zone:"):
+                    from ..core import zones as _z
+                    tint = _z.color_of(m["shader"][6:])
+                batches.append({"tint": tint, "tex": [sc._fix(m.get("texture")), "", "", "", "", "", ""], "kind": kind, "lit": False,
                                 "grass": False, "lm_sun": 1.0, "dscale": 1.0, "dmode": 0, "first": ebase,
                                 "count": len(idx) * 3, "vfirst": vbase, "vcount": len(pos), "cells": u.astype(np.int32),
                                 "starts": (ebase + st * 3).astype(np.int64), "counts": (cnt * 3).astype(np.int32)})
@@ -1553,6 +2356,34 @@ void main() {
         self._tex_total = getattr(self, "_tex_total", 0) + len(names)
         self._loader.start()
 
+    def replace_meshes(self, k, meshes):
+        """Instance k drawn with other meshes (a zone's new kind: its colour is its batch's): the old triangles
+        collapse for good, the new ones are appended as the instance's parts."""
+        I = self.instance(k)
+        sc_ = self._scene
+        if I is None or sc_ is None:
+            return
+        V = sc_["v"]
+        for part in I["parts"]:
+            a, n = part["v0"], part["count"]
+            V["p"][a:a + n] = V["p"][a]
+            if self._vbo is not None:
+                self._appends.append(("v", a, a + n))
+        tmp = {"matrix": np.array(I["matrix"], np.float64), "kind": I.get("kind")}
+        ids = self.add_instances([(tmp, meshes)])
+        if not ids:
+            return
+        t = sc_["instances"].pop()
+        sc_["tri_inst"][sc_["tri_inst"] == t["id"]] = k
+        self._tris.pop(k, None)
+        self._tris.pop(t["id"], None)
+        I["parts"] = t["parts"]
+        if I.get("hidden"):
+            self._collapse(I)
+            self._upd.add(k)
+        self._hl_dirty = True
+        self.update()
+
     def remove_placed(self, k):
         """An object placed in this session goes away (hidden, left out of the export and the save)."""
         I = self.instance(k)
@@ -1564,6 +2395,159 @@ void main() {
         self.update_export_btn()
         self.sceneEdited.emit()
         self.placedChanged.emit()
+
+    @staticmethod
+    def can_delete(I):
+        """What Del removes: what was placed here, and in an SDK scene its static objects, props, spawn objects,
+        lights, glows and way points."""
+        if I is None or I.get("deleted") or I.get("owner_id") is not None:
+            return False
+        if I.get("placed") or I.get("kind") == "ai_brush":
+            return True
+        return I.get("kind") == "sdk" and I.get("marker") in (None, "spawn", "light", "glow", "way", "portal")
+
+    def delete_object(self, k):
+        """Del: an object of the scene goes away - hidden, its section dropped from its part when the scene is saved,
+        and taken out of the compiled level by "To the game" (Ctrl+Z brings it back until then)."""
+        I = self.instance(k)
+        if not self.can_delete(I):
+            return
+        if I.get("placed"):
+            self.remove_placed(k)
+            return
+        I["deleted"] = True
+        self.set_hidden([k], True)
+        self.edited.add(k)
+        if I.get("way_info") is not None:
+            I["way_info"]["dirty"] = True
+        self.undo.append(("del", k))
+        if self.sel == k:
+            self.select(None)
+        self.update_export_btn()
+        self.sceneEdited.emit()
+
+    def delete_selected(self):
+        """Del on the selection: what can go goes (one Ctrl+Z brings back the scene's own ones)."""
+        ks = [k_ for k_ in self.selected() if self.can_delete(self.instance(k_))]
+        if not ks:
+            return
+        mine = []
+        for k_ in ks:
+            I = self.instance(k_)
+            if I.get("placed"):
+                self.remove_placed(k_)
+                continue
+            n0 = len(self.undo)
+            self.delete_object(k_)
+            if len(self.undo) > n0 and self.undo[-1] == ("del", k_):
+                self.undo.pop()
+                mine.append(k_)
+        if len(mine) == 1:
+            self.undo.append(("del", mine[0]))
+        elif mine:
+            self.undo.append(("multi_del", mine))
+        self.sel_extra = set()
+        self.select(None)
+
+    def duplicate_selected(self):
+        """Ctrl+D: copies of the selection where they stand, selected and following the mouse (as G)."""
+        if self.duplicator is None or self.mode != "fly":
+            return
+        ids = self.duplicator(self.selected())
+        if not ids:
+            return
+        self.sel_extra = set(ids[1:])
+        self.sel = None
+        self.select_keep(ids[0])
+        self._hl_dirty = True
+        self._start_op("move")
+
+    def _bottom_of(self, k):
+        """The lowest point of an instance and the middle of its footprint (markers and zones: their place)."""
+        I = self.instance(k)
+        M = np.asarray(I["matrix"], np.float64)
+        if I.get("marker") or I.get("zone") or not I.get("parts"):
+            return M[3, :3].copy(), M[3, :3].copy()
+        V = self._scene["v"]["p"]
+        P = np.concatenate([V[p_["v0"]:p_["v0"] + p_["count"]] for p_ in I["parts"]]).astype(np.float64)
+        lo, hi = P.min(0), P.max(0)
+        c = (lo + hi) / 2
+        return np.array([c[0], lo[1], c[2]]), hi
+
+    def drop_to_ground(self):
+        """End: the selection put down on what is under it (the scene's geometry, not the selection itself)."""
+        if self._scene is None:
+            return
+        ks = self.selected()
+        skip = np.array(sorted(set(ks) | set(self._zone_ids())), np.int32)
+        items = []
+        for k_ in ks:
+            I = self.instance(k_)
+            if I is None:
+                continue
+            bottom, top = self._bottom_of(k_)
+            o = np.array([bottom[0], max(top[1], bottom[1]) + 0.5, bottom[2]])
+            r = sc.pick(self._scene, o, np.array([0.0, -1.0, 0.0]), max_t=2000.0, skip=skip)
+            if r is None:
+                continue
+            dy = (o[1] - r[0]) - bottom[1]
+            if abs(dy) < 1e-4:
+                continue
+            M = np.asarray(I["matrix"], np.float64).copy()
+            items.append((k_, M.copy()))
+            M[3, 1] += dy
+            self.set_matrix(k_, M)
+            self.edited.add(k_)
+        if items:
+            self.undo.append(("multi", items) if len(items) > 1 else items[0])
+            self.update_export_btn()
+            self.sceneEdited.emit()
+            self._fill_inspector()
+
+    def _box_of(self, k):
+        I = self.instance(k)
+        if I is None or not I.get("parts"):
+            return None
+        V = self._scene["v"]["p"]
+        lo = np.full(3, np.inf)
+        hi = np.full(3, -np.inf)
+        for p_ in I["parts"]:
+            P = V[p_["v0"]:p_["v0"] + p_["count"]]
+            if len(P):
+                lo = np.minimum(lo, P.min(0))
+                hi = np.maximum(hi, P.max(0))
+        return (lo, hi) if np.isfinite(lo).all() else None
+
+    def select_linked(self, touch=0.05, big=60.0):
+        """L: the selection grows by the scene's objects that touch it (their boxes overlap) - the walls, roof and
+        windows of a house are objects of their own (one per material). Terrain, huge pieces and props (trees ...) are
+        left out.
+        Again: it grows further."""
+        if self._scene is None or self.sel is None:
+            return
+        sel_ = set(self.selected())
+        cand = [k_ for k_, I in enumerate(self.instances()) if I.get("kind") == "sdk" and not I.get("marker")
+                and not I.get("deleted") and not I.get("hidden") and k_ not in sel_
+                and "/mu/" not in "/" + str(I.get("visual", ""))]      # trees and props are placements of their own
+        boxes = {k_: self._box_of(k_) for k_ in cand}
+        boxes = {k_: b for k_, b in boxes.items() if b is not None and (b[1] - b[0]).max() < big}
+        if not boxes:
+            return
+        ks = np.array(list(boxes))
+        lo = np.array([boxes[k_][0] for k_ in ks])
+        hi = np.array([boxes[k_][1] for k_ in ks])
+        add = set()
+        for k_ in self.selected():
+            b = self._box_of(k_)
+            if b is None:
+                continue
+            ov = np.all(lo <= b[1] + touch, axis=1) & np.all(hi >= b[0] - touch, axis=1)
+            add |= set(int(x) for x in ks[ov])
+        if add:
+            self.sel_extra |= add
+            self._hl_dirty = True
+            self._fill_inspector()
+            self.update()
 
     def drop_point(self, x, y):
         """The point of the scene under (x, y) in the widget, or 8 m in front of the camera there."""
@@ -1606,6 +2590,8 @@ void main() {
             if I is None or bool(I.get("hidden")) == bool(hidden):
                 continue
             I["hidden"] = bool(hidden)
+            if I.get("range_id") is not None:
+                self.set_hidden([I["range_id"]], hidden)
             if hidden:
                 self._collapse(I)
                 self._upd.add(k)
@@ -1647,10 +2633,98 @@ void main() {
                 self.update_export_btn()
 
     def undo_last(self):
-        if self.undo:
-            k, M = self.undo.pop()
-            self.set_matrix(k, M)
-            self.select(k)
+        """Ctrl+Z / the inspector's Undo: one step back in the scene's history."""
+        if not self.history.undo():
+            self.window().statusBar().showMessage(tr("hist.none_undo"), 3000) if hasattr(self.window(), "statusBar") else None
+
+    def redo_last(self):
+        if not self.history.redo():
+            self.window().statusBar().showMessage(tr("hist.none_redo"), 3000) if hasattr(self.window(), "statusBar") else None
+
+    def apply_state(self, k, st):
+        """The history puts instance k back as it was (st: its state; None: it did not exist - an object placed or
+        created later), and draws it so."""
+        from .history import state_of, _copy
+        I = self.instance(k)
+        if I is None:
+            return
+        cur = state_of(I)
+        if st is None:                               # made after: gone again
+            st = dict(cur)
+            st["deleted"] = True
+        if I.get("gone") and not st.get("deleted"):   # its section left the part at a save: it cannot come back
+            self.window().statusBar().showMessage(tr("hist.gone"), 6000) if hasattr(self.window(), "statusBar") else None
+            st = dict(st)
+            st["deleted"] = True
+        if st.get("sectors") != cur.get("sectors") and not st.get("sector_edit") and st.get("sectors"):
+            st = dict(st)                             # a save took the change in: the old sector is a change now
+            st["sector_edit"] = st["sectors"][0]
+        for key in set(cur) - set(st):
+            if key != "gone":
+                I.pop(key, None)
+        for key, v in st.items():
+            if key == "gone":
+                continue
+            if key == "way_info" and isinstance(I.get("way_info"), dict) and isinstance(v, dict):
+                I["way_info"].clear()                 # shared by the way's points: in place
+                I["way_info"].update(_copy(v))
+                continue
+            I[key] = _copy(v)
+        if "matrix" in st:
+            self.set_matrix(k, np.asarray(I["matrix"], np.float64), record=False)
+        if I.get("range_id") is not None:             # a lamp's range sphere: its range
+            J = self.instance(I["range_id"])
+            try:
+                r = float((I.get("light_edit") or {}).get("range", (I.get("light") or {}).get("range", 0)) or 0)
+            except ValueError:
+                r = 0
+            if J is not None and r > 0:
+                J["zone_r"] = r
+                self.set_matrix(k, I["matrix"], record=False)
+        if cur.get("zone") != I.get("zone") and I.get("shapes"):
+            from ..core import zones
+            pv, nv, fv = zones.shape_mesh(I["shapes"])
+            self.replace_meshes(k, [{"pos": pv, "nor": nv, "uv": np.zeros((len(pv), 2), np.float32),
+                                     "idx": fv, "texture": "", "shader": "$zone:" + I["zone"]}])
+        if not _same_list(cur.get("sculpt"), I.get("sculpt")):
+            self._replay_sculpt(k)
+        self.set_hidden([k], bool(I.get("deleted")))
+        if I.get("placed"):
+            self.placedChanged.emit()
+
+    def after_history(self, ks, glob_keys):
+        """After an undo / redo: the edited marks, the selection, the inspector, the overlays."""
+        for k in ks:
+            set.add(self.edited, k)                   # differs from the saved scene (or may): saved next time
+        live = [k for k in ks if self.instance(k) is not None and not self.instance(k).get("deleted")]
+        self.sel_extra = set(live[1:])
+        self.sel = None
+        self.select_keep(live[0] if live else None)
+        if "grass_strokes" in glob_keys and self.brush_done is not None:
+            self.brush_done({"grass"})
+        self.update_export_btn()
+        self.sceneEdited.emit()
+        self._hl_dirty = True
+        self.update()
+
+    def _replay_sculpt(self, k):
+        """A terrain instance's vertices again from how they were before any brush, with its strokes now."""
+        from ..core import terrain_edit
+        I = self.instance(k)
+        orig = I.get("_terrain0")
+        if orig is None or self._scene is None:
+            return
+        V = self._scene["v"]
+        M = np.asarray(I["matrix"], np.float64)
+        Ri = np.linalg.inv(M[:3, :3])
+        for part, p0 in zip(I["parts"], orig):
+            a, n = part["v0"], part["count"]
+            P = p0.astype(np.float64) @ M[:3, :3] + M[3, :3]
+            P2 = terrain_edit.apply_strokes(P, I.get("sculpt") or []) if I.get("sculpt") else P
+            V["p"][a:a + n] = P2.astype(np.float32)
+            part["pos0"][:] = ((P2 - M[3, :3]) @ Ri).astype(np.float32)
+            self._appends.append(("v", a, a + n))
+        self._tris.pop(k, None)
 
     def _flush_edits(self):
         """GL thread: vertex ranges of moved instances to the card; the highlight of the selection."""
@@ -1672,11 +2746,23 @@ void main() {
             self._upd.clear()
         if self._hl_dirty:
             self._hl_dirty = False
+            if self._hl2 is not None:
+                self._hl2[0].destroy()
+                self._hl2 = None
+            if self.group and self._scene is not None:
+                tris = np.concatenate([self._tris_of(k) for k in sorted(self.group)] or [np.zeros(0, np.int64)])
+                if len(tris):
+                    idx = self._scene["i"].reshape(-1, 3)[tris].reshape(-1).astype(np.uint32)
+                    b2 = QOpenGLBuffer(QOpenGLBuffer.Type.IndexBuffer)
+                    b2.create()
+                    b2.bind()
+                    b2.allocate(idx.tobytes(), idx.nbytes)
+                    self._hl2 = (b2, len(idx))
             if self._hl is not None:
                 self._hl[0].destroy()
                 self._hl = None
             if self.sel is not None and self._scene is not None:
-                tris = self._tris_of(self.sel)
+                tris = np.concatenate([self._tris_of(k_) for k_ in self.selected()])
                 if len(tris):
                     idx = self._scene["i"].reshape(-1, 3)[tris].reshape(-1).astype(np.uint32)
                     b = QOpenGLBuffer(QOpenGLBuffer.Type.IndexBuffer)
@@ -1686,20 +2772,46 @@ void main() {
                     self._hl = (b, len(idx))
 
     def _draw_highlight(self, f, p):
+        if self._hl2 is not None:                # the selection's group: its own colour, only what is in sight
+            self._hl2[0].bind()
+            f.glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)
+            for n_ in ("u_has_tex", "u_lit", "u_dmode", "u_aref", "u_has_lm", "u_alpha"):
+                p.setUniformValue(self._loc[n_], 0.0)
+            p.setUniformValue(self._loc["u_color"], QVector3D(*GROUP_COLOR))
+            f.glDepthMask(False)
+            f.glEnable(GL_POLYGON_OFFSET_LINE)
+            f.glPolygonOffset(-1.0, -2.0)
+            self._de(GL_TRIANGLES, self._hl2[1], GL_UNSIGNED_INT, 0)
+            f.glDisable(GL_POLYGON_OFFSET_LINE)
+            f.glDepthMask(True)
+            f.glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
+            self._ibo.bind()
         if self._hl is None:
             return
         self._hl[0].bind()
         f.glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)
-        f.glDepthFunc(GL_ALWAYS)
         p.setUniformValue(self._loc["u_has_tex"], 0.0)
         p.setUniformValue(self._loc["u_lit"], 0.0)
         p.setUniformValue(self._loc["u_dmode"], 0.0)
         p.setUniformValue(self._loc["u_aref"], 0.0)
-        p.setUniformValue(self._loc["u_alpha"], 0.0)
         p.setUniformValue(self._loc["u_has_lm"], 0.0)
         p.setUniformValue(self._loc["u_color"], QVector3D(*HL_COLOR))
+        f.glDepthMask(False)
+        # what other objects hide: faint, so the selection is still found but the picture does not drown in lines
+        f.glEnable(GL_BLEND)
+        f.glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+        f.glDepthFunc(GL_GREATER)
+        p.setUniformValue(self._loc["u_alpha"], 0.12)
         self._de(GL_TRIANGLES, self._hl[1], GL_UNSIGNED_INT, 0)
+        # what is in sight: full colour, pulled a little towards the camera so the lines win over their own faces
+        f.glDisable(GL_BLEND)
         f.glDepthFunc(GL_LEQUAL)
+        f.glEnable(GL_POLYGON_OFFSET_LINE)
+        f.glPolygonOffset(-1.0, -2.0)
+        p.setUniformValue(self._loc["u_alpha"], 0.0)
+        self._de(GL_TRIANGLES, self._hl[1], GL_UNSIGNED_INT, 0)
+        f.glDisable(GL_POLYGON_OFFSET_LINE)
+        f.glDepthMask(True)
         f.glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
 
     # ---- layers over the level: the AI grid (points) and the collision mesh (wireframe)
@@ -1778,7 +2890,7 @@ void main() {
 
     def _draw_overlays(self, f, p, mvp, cam):
         drawn = False
-        for key in ("cform", "ai"):
+        for key in ("cform", "ai", "grass"):
             o = self.overlays.get(key)
             if not self.show_overlay.get(key) or o is None or o["vbo"] is None:
                 continue
@@ -1847,9 +2959,56 @@ void main() {
             qp.setPen(QColor(232, 236, 240))
             qp.drawText(tr_, Qt.AlignmentFlag.AlignCenter, name)
             self._label_hits[i] = tr_
+            self._paint_ways(qp, i)
+            self._paint_brush(qp, i)
             self._paint_cube(qp, i, rx + rw - CUBE_PX - 14, top + CUBE_PX + 6)
             self._paint_gizmo(qp, i)
         qp.end()
+
+    def _paint_ways(self, qp, i):
+        """The links of the ways the selection's points belong to: lines with an arrow at the target, a link both ways
+        without one; the points' names."""
+        infos = []
+        for k_ in self.selected():
+            J = self.instance(k_)
+            wi = J.get("way_info") if J is not None else None
+            if wi is not None and all(wi is not x for x in infos):
+                infos.append(wi)
+        if not infos:
+            return
+        pts = {}
+        for J in self.instances():
+            wi = J.get("way_info")
+            if wi is not None and any(wi is x for x in infos) and not J.get("deleted"):
+                pts[(id(wi), J["wp"])] = (np.asarray(J["matrix"], np.float64)[3, :3], J.get("wp_name", ""))
+        qp.setBrush(QColor(255, 210, 60))
+        for wi in infos:
+            for a, lst in wi["links"].items():
+                pa = pts.get((id(wi), a))
+                for b, _w in lst:
+                    pb = pts.get((id(wi), b))
+                    if pa is None or pb is None:
+                        continue
+                    A, B = self.project(pa[0], i), self.project(pb[0], i)
+                    if A is None or B is None:
+                        continue
+                    both = any(t == a for t, _w2 in wi["links"].get(b, []))
+                    qp.setPen(QPen(QColor(255, 210, 60), 2))
+                    qp.drawLine(A, B)
+                    if not both:
+                        d = B - A
+                        L_ = math.hypot(d.x(), d.y())
+                        if L_ > 12:
+                            ux, uy = d.x() / L_, d.y() / L_
+                            tip = QPointF(B.x() - ux * 6, B.y() - uy * 6)
+                            qp.drawPolygon(QPolygonF([tip, QPointF(tip.x() - ux * 10 - uy * 5, tip.y() - uy * 10 + ux * 5),
+                                                      QPointF(tip.x() - ux * 10 + uy * 5, tip.y() - uy * 10 - ux * 5)]))
+            qp.setPen(QColor(255, 235, 150))
+            for (wid, _i), (p_, nm) in pts.items():
+                if wid == id(wi):
+                    P = self.project(p_, i)
+                    if P is not None:
+                        qp.drawText(QPointF(P.x() + 6, P.y() - 6), nm)
 
     def _cam_rot(self, cam):
         """Rows: the camera's right, up and backward axes in X-Ray coordinates."""
@@ -1863,44 +3022,152 @@ void main() {
         return right * flip, up * flip, fwd * flip
 
     def _paint_cube(self, qp, i, cx, cy):
+        """The navigation cube, as Blender's / a ViewCube: every visible face in 3 x 3 parts - the middle looks at the
+        face, the sides at the edge (45 degrees between two faces), the corners at the corner - and four arrows around
+        it that turn the view by 90 degrees (left, right, up, down)."""
         right, up, fwd = self._cam_rot(self.cams[i])
+        k = CUBE_PX * 0.62
+
+        def pt(c):
+            return QPointF(cx + float(np.dot(c, right)) * k, cy - float(np.dot(c, up)) * k)
+        # the whole cube's edges, faint, so a face-on view still reads as a cube
+        qp.setPen(QPen(QColor(230, 235, 240, 90), 1))
+        qp.setBrush(Qt.BrushStyle.NoBrush)
+        for a_ in (-1, 1):
+            for b_ in (-1, 1):
+                for axis in range(3):
+                    p0, p1 = np.zeros(3), np.zeros(3)
+                    o = [q for q in range(3) if q != axis]
+                    p0[o[0]] = p1[o[0]] = a_
+                    p0[o[1]] = p1[o[1]] = b_
+                    p0[axis], p1[axis] = -1, 1
+                    qp.drawLine(pt(p0), pt(p1))
         faces = []
         for n, (label, _y, _p) in CUBE_FACES.items():
             n = np.array(n, np.float64)
             if np.dot(n, fwd) >= -1e-3:
                 continue                            # facing away
-            a = np.array([1, 0, 0]) if abs(n[0]) < 0.5 else np.array([0, 1, 0])
+            faces.append((float(np.dot(n, fwd)), label, n))
+        faces.sort(key=lambda x: -x[0])              # far first
+        hover = getattr(self, "_cube_hover", None)
+        hits = []
+        edges = (-1.0, -0.42, 0.42, 1.0)             # the 3 x 3 split of a face (the middle is the biggest)
+        for depth, label, n in faces:
+            a = np.array([1.0, 0, 0]) if abs(n[0]) < 0.5 else np.array([0, 1.0, 0])
             u = np.cross(n, a)
             v = np.cross(n, u)
-            corners = [n + u * su + v * sv for su, sv in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
-            poly = QPolygonF([QPointF(cx + float(np.dot(c, right)) * CUBE_PX * 0.62, cy - float(np.dot(c, up)) * CUBE_PX * 0.62)
-                              for c in corners])
-            faces.append((float(np.dot(n, fwd)), poly, label, n))
-        faces.sort(key=lambda x: -x[0])              # far first
-        # the whole cube's edges, faint, so a face-on view still reads as a cube
-        qp.setPen(QPen(QColor(230, 235, 240, 90), 1))
-        qp.setBrush(Qt.BrushStyle.NoBrush)
-        corner = lambda c: QPointF(cx + float(np.dot(c, right)) * CUBE_PX * 0.62, cy - float(np.dot(c, up)) * CUBE_PX * 0.62)  # noqa: E731
-        for a_ in (-1, 1):
-            for b_ in (-1, 1):
-                for axis in range(3):
-                    p0, p1 = np.zeros(3), np.zeros(3)
-                    o = [k for k in range(3) if k != axis]
-                    p0[o[0]] = p1[o[0]] = a_
-                    p0[o[1]] = p1[o[1]] = b_
-                    p0[axis], p1[axis] = -1, 1
-                    qp.drawLine(corner(p0), corner(p1))
-        hits = []
-        for depth, poly, label, n in faces:
             shade = int(90 + 120 * min(1.0, -depth))
-            qp.setPen(QPen(QColor(30, 34, 40), 1))
-            qp.setBrush(QColor(shade, shade + 8, shade + 18, 230))
-            qp.drawPolygon(poly)
+            for iu in range(3):
+                for iv in range(3):
+                    u0, u1, v0, v1 = edges[iu], edges[iu + 1], edges[iv], edges[iv + 1]
+                    poly = QPolygonF([pt(n + u * su + v * sv) for su, sv in ((u0, v0), (u1, v0), (u1, v1), (u0, v1))])
+                    d = n + u * (iu - 1) + v * (iv - 1)          # face, edge or corner direction
+                    key = tuple(int(x) for x in np.round(d))
+                    sub = 0 if (iu, iv) == (1, 1) else (10 if 1 in (iu, iv) else 20)
+                    hl = hover is not None and hover[0] == i and hover[1] == key
+                    c = shade - sub + (40 if hl else 0)
+                    qp.setPen(QPen(QColor(30, 34, 40), 1))
+                    qp.setBrush(QColor(max(0, min(255, c)), max(0, min(255, c + 8)), max(0, min(255, c + 18)), 235))
+                    qp.drawPolygon(poly)
+                    hits.append((poly, key, label if (iu, iv) == (1, 1) else None))
             if -depth > 0.35:
+                mid = QPolygonF([pt(n + u * su + v * sv) for su, sv in ((-0.42, -0.42), (0.42, -0.42), (0.42, 0.42), (-0.42, 0.42))])
                 qp.setPen(QColor(20, 24, 28))
-                qp.drawText(poly.boundingRect(), Qt.AlignmentFlag.AlignCenter, tr(label))
-            hits.append((poly, label))
-        self._cube_hits[i] = hits[::-1]              # nearest first for clicks
+                f = qp.font()
+                f.setPointSizeF(max(6.0, f.pointSizeF() * (0.8 if -depth > 0.8 else 0.65)))
+                qp.setFont(f)
+                qp.drawText(mid.boundingRect().adjusted(-8, 0, 8, 0), Qt.AlignmentFlag.AlignCenter, tr(label))
+        # the arrows: 90 degrees left / right (around the vertical), up / down (over the top)
+        r = CUBE_PX + 4
+        arrows = {"left": (-r, 0), "right": (r, 0), "up": (0, -r), "down": (0, r)}
+        for name, (dx, dy) in arrows.items():
+            ax, ay = cx + dx, cy + dy
+            s_ = 6
+            if name == "left":
+                tri = [(ax - s_, ay), (ax + s_ * 0.6, ay - s_), (ax + s_ * 0.6, ay + s_)]
+            elif name == "right":
+                tri = [(ax + s_, ay), (ax - s_ * 0.6, ay - s_), (ax - s_ * 0.6, ay + s_)]
+            elif name == "up":
+                tri = [(ax, ay - s_), (ax - s_, ay + s_ * 0.6), (ax + s_, ay + s_ * 0.6)]
+            else:
+                tri = [(ax, ay + s_), (ax - s_, ay - s_ * 0.6), (ax + s_, ay - s_ * 0.6)]
+            poly = QPolygonF([QPointF(x, y) for x, y in tri])
+            hl = hover is not None and hover[0] == i and hover[1] == name
+            qp.setPen(QPen(QColor(20, 24, 28), 1))
+            qp.setBrush(QColor(255, 200, 110, 240) if hl else QColor(220, 226, 234, 200))
+            qp.drawPolygon(poly)
+            hit = QPolygonF([QPointF(ax - 9, ay - 9), QPointF(ax + 9, ay - 9), QPointF(ax + 9, ay + 9), QPointF(ax - 9, ay + 9)])
+            hits.append((hit, name, None))
+        self._cube_hits[i] = hits[::-1]              # nearest first for clicks (the arrows first)
+
+    def _cube_at(self, vi, pos):
+        for poly, key, label in self._cube_hits.get(vi, []):
+            if poly.containsPoint(pos, Qt.FillRule.OddEvenFill):
+                return key, label
+        return None
+
+    def view_dir(self, i, n, face=None):
+        """View i looks along -n (n: X-Ray direction from what it looks at towards the eye - a face, edge or corner
+        of the navigation cube), at what it looked at. Faces turn the view orthographic, as before."""
+        n = np.asarray(n, np.float64)
+        n = n / (np.linalg.norm(n) or 1)
+        cam = self.cams[i]
+        dist = cam.osize / math.tan(math.radians(30)) if cam.ortho else 30.0
+        target = cam.eye + self._dir(cam) * dist
+        f = np.array([-n[0], -n[1], n[2]])          # the GL forward
+        pitch = max(-1.5697, min(1.5697, math.asin(max(-1.0, min(1.0, f[1])))))
+        if abs(f[1]) > 0.999:
+            yaw = cam.yaw                            # straight down or up: the view keeps its turn
+        else:
+            yaw = math.atan2(f[0], -f[2])
+        cam.yaw, cam.pitch = yaw, pitch
+        if face is not None:
+            cam.ortho = True
+        cam.face = face
+        if cam.ortho:
+            cam.osize = dist * math.tan(math.radians(30))
+        cam.eye = target - self._dir(cam) * max(dist, self.radius * 1.5 if face else dist)
+        self.update()
+
+    def turn_view(self, i, where):
+        """The arrows of the cube: the view turned by 90 degrees and snapped to the nearest face, edge or corner."""
+        right, up, fwd = self._cam_rot(self.cams[i])
+        n = -np.asarray(fwd, np.float64)             # towards the eye
+        if where in ("left", "right"):
+            if abs(n[1]) > 0.999:                    # straight from above or below: the picture turns instead
+                cam = self.cams[i]
+                cam.yaw += math.pi / 2 * (1 if where == "right" else -1)
+                self.update()
+                return
+            ang = math.pi / 2 * (-1 if where == "right" else 1)     # the eye goes to the right: the right face
+            c, s_ = math.cos(ang), math.sin(ang)
+            n = np.array([c * n[0] + s_ * n[2], n[1], -s_ * n[0] + c * n[2]])
+        else:
+            ax = np.asarray(right, np.float64)
+            ax /= np.linalg.norm(ax) or 1
+            ang = math.pi / 2 * (1 if where == "up" else -1)
+            n0 = n
+            n = n * math.cos(ang) + np.cross(ax, n) * math.sin(ang) + ax * np.dot(ax, n) * (1 - math.cos(ang))
+            h0, h1 = n0 * [1, 0, 1], n * [1, 0, 1]
+            if abs(n0[1]) < 0.999 and float(h0 @ h1) < 0:     # over the top (or under): it stops there
+                n = np.array([0.0, 1.0 if where == "up" else -1.0, 0.0])
+                if float(n0[1]) * n[1] > 0.999:
+                    n = n0
+        best, bd = None, -2.0
+        for x in (-1, 0, 1):
+            for y in (-1, 0, 1):
+                for z in (-1, 0, 1):
+                    if x == y == z == 0:
+                        continue
+                    d = np.array([x, y, z], np.float64)
+                    d /= np.linalg.norm(d)
+                    if float(d @ n) > bd:
+                        best, bd = (x, y, z), float(d @ n)
+        face = next((lab for key, (lab, _y, _p) in CUBE_FACES.items() if key == best), None)
+        if bd > 0.97:
+            self.view_dir(i, best, face)
+        else:
+            self.view_dir(i, n)
 
     def _paint_gizmo(self, qp, i):
         I = self.instance()
@@ -1987,25 +3254,26 @@ void main() {
         return None if best is None else (best[1], True)
 
     def set_source_choice(self, current, other_exists, switch):
-        """current: 'compiled' / 'sdk'; the button offers the other form when the game has it."""
-        m = QMenu(self)
-        for key in ("compiled", "sdk"):
-            a = m.addAction(tr("src." + key))
-            a.setCheckable(True)
-            a.setChecked(key == current)
-            a.setEnabled(key == current or other_exists)
-            if key != current:
-                a.triggered.connect(lambda _c=False: switch())
-        if current == "compiled":
-            m.addSeparator()
-            m.addAction(tr("dc.menu"), self.decompileRequested.emit)
-        self.source_btn.setMenu(m)
+        """current: 'compiled' / 'sdk'. The other side's button switches: to the twin when the game has it; from
+        the game to the editor also without one (the main window makes it from the level first)."""
+        self._source_switch = switch
         self._source_current = current
         self._has_twin = bool(other_exists)
+        for key, b in self._src_btns.items():
+            b.setChecked(key == current)
+            b.setEnabled(key == current or other_exists or (current == "compiled" and key == "sdk"))
+        ed = self._src_btns["sdk"]
+        ed.setToolTip(tr("src.editor_tip") if current == "compiled" and not other_exists else tr("src.editor_on"))
+        self._src_btns["compiled"].setToolTip(tr("src.game_tip"))
         self.update_export_btn()
-        self.source_btn.setText(tr("src." + current) + " ▾")
         self.source_btn.setVisible(self.mode == "fly")
-        self.rc_btn.setVisible(self.mode == "fly" and current == "compiled" and bool(self.instances()))
+        self.rc_box.setVisible(self.mode == "fly" and current == "compiled" and bool(self.instances()))
+
+    def _source_clicked(self, key):
+        for k, b in self._src_btns.items():          # the buttons show where we are until the switch happens
+            b.setChecked(k == self._source_current)
+        if key != self._source_current and self._source_switch is not None:
+            self._source_switch()
 
     def update_export_btn(self):
         """The export / save button: shown over a level or SDK scene, active once something was moved."""
@@ -2017,7 +3285,9 @@ void main() {
         self.export_btn.setVisible(self.mode == "fly" and bool(self.instances()))
         self.game_btn.setText("⇪ " + tr("ge.button"))
         self.game_btn.setToolTip(tr("ge.tip"))
-        self.game_btn.setVisible(self.mode == "fly" and sdk_ and getattr(self, "_has_twin", False))
+        self.game_menu_btn.setToolTip(tr("ge.more"))
+        self.game_box.setVisible(self.mode == "fly" and sdk_)
+        self.game_btn.setEnabled(True)
 
     def set_recompute_state(self, pending):
         """pending: key -> True (stale) / False (done); a done step gets a check mark, a stale one is enabled."""
@@ -2059,16 +3329,54 @@ void main() {
         return a, b - a
 
     def pick_at(self, x, y):
-        """-> (instance or -1 for the level itself, hit point) or None for nothing."""
+        """-> (instance or -1 for the level itself, hit point) or None for nothing. Points that belong to another
+        object (an anomal zone's artefact ways made by the tool) pick that object."""
+        r = self._pick_at(x, y)
+        if r is not None and r[0] >= 0:
+            I = self.instance(r[0])
+            if I is not None and I.get("owner_id") is not None:
+                return I["owner_id"], r[1]
+        return r
+
+    def _pick_at(self, x, y):
         if self._scene is None or not len(self._scene["i"]) or not len(self._scene["v"]):
             return None
         o, d = self.ray(x, y)
-        r = sc.pick(self._scene, o, d, max_t=float(np.linalg.norm(d)))
-        if r is None:
-            return None
-        t, _tri, inst = r
         dn = d / np.linalg.norm(d)
-        return inst, o + dn * t
+        zones_ = self._zone_ids()
+        if not zones_:
+            r = sc.pick(self._scene, o, d, max_t=float(np.linalg.norm(d)))
+            if r is None:
+                return None
+            t, _tri, inst = r
+            return inst, o + dn * t
+        # zones are see-through volumes: what is in them or behind them wins; a zone is hit where nothing solid is
+        # inside it along the ray
+        shown = [k for k, vis in zones_.items() if vis]
+        solid = sc.pick(self._scene, o, d, max_t=float(np.linalg.norm(d)), skip=np.array(list(zones_), np.int32))
+        zone = sc.pick(self._scene, o, d, max_t=float(np.linalg.norm(d)), only=np.array(shown, np.int32)) if shown else None
+        if zone is not None:
+            I = self.instance(zone[2])
+            far = solid is None
+            if solid is not None and I is not None:
+                p_ = o + dn * solid[0]
+                far = solid[0] > zone[0] and np.linalg.norm(p_ - I["matrix"][3, :3]) > I.get("zone_r", 0.0)
+            if far:
+                return zone[2], o + dn * zone[0]
+        if solid is None:
+            return None
+        return solid[2], o + dn * solid[0]
+
+    def _zone_ids(self):
+        """Zone instances -> drawn now (anomalies and radiation by the View switch, restrictors by theirs)."""
+        out = {}
+        for k, I in enumerate(self.instances()):
+            z = I.get("zone")
+            if z and not I.get("hidden"):
+                faint = z in ("restrictor",)
+                out[k] = self.lamps_on if z == "lamp" else self.portals_on if z == "portal" else \
+                    self.restrictors_on if faint else self.zones_on
+        return out
 
     # ---- G / R / T: Blender-style editing with the mouse
     def _start_op(self, mode, axis=None, pos=None, drag=False):
@@ -2080,8 +3388,10 @@ void main() {
         self._keys.clear()
         pos = QPointF(pos) if pos is not None else QPointF(self.mapFromGlobal(self.cursor().pos()))
         vi = self._view_at(pos.x(), pos.y())
+        others = {k_: self.instance(k_)["matrix"].copy() for k_ in self.selected()[1:]
+                  if self.instance(k_) is not None and not (mode == "scale" and self.instance(k_).get("kind") == "spawn")}
         self._op = {"mode": mode, "axis": axis, "m0": I["matrix"].copy(), "x0": QPointF(pos), "hit0": None,
-                    "drag": drag, "view": vi}
+                    "drag": drag, "view": vi, "others": others}
         if not drag:
             self.setMouseTracking(True)
         self._op_update(QPointF(pos))
@@ -2143,30 +3453,62 @@ void main() {
             M = m0.copy()
             M[:3, :3] = S[:, None] * m0[:3, :3]
         self.set_matrix(self.sel, M, record=False)
+        if op.get("others"):                      # the rest of the selection: the same move about the active one
+            T = np.linalg.inv(m0) @ M
+            for k_, M0 in op["others"].items():
+                self.set_matrix(k_, M0 @ T, record=False)
 
     def _end_op(self, apply):
         op, self._op = self._op, None
-        self.setMouseTracking(self.views_n > 1)
+        self.setMouseTracking(True)
         if op is None:
             return
         self.update()
+        others = op.get("others") or {}
         if apply:
-            self.undo.append((self.sel, op["m0"]))
-            self.edited.add(self.sel)
-            self.set_matrix(self.sel, self.instance()["matrix"])
+            self.undo.append(("multi", [(self.sel, op["m0"])] + list(others.items())) if others else (self.sel, op["m0"]))
+            for k_ in [self.sel] + list(others):
+                self.edited.add(k_)
+                self.set_matrix(k_, self.instance(k_)["matrix"])
         else:
             self.set_matrix(self.sel, op["m0"], record=False)
+            for k_, M0 in others.items():
+                self.set_matrix(k_, M0, record=False)
 
     def contextMenuEvent(self, e):
         if self._op is not None or self.mode != "fly" or self._scene is None:
             return
         menu = QMenu(self)
         I = self.instance()
+        if I is not None and I.get("way_info") is not None and self.way_ops is not None:
+            menu.addAction(tr("mk.add_point"), lambda: self.way_ops("add"))
+            if any((self.instance(k_) or {}).get("way_info") is I["way_info"] for k_ in self.selected()[1:]):
+                menu.addAction(tr("mk.link"), lambda: self.way_ops("link"))
+                menu.addAction(tr("mk.unlink"), lambda: self.way_ops("unlink"))
+            menu.addSeparator()
         if I is not None:
-            if I.get("placed"):
-                menu.addAction(tr("sel.remove_placed"), lambda: self.remove_placed(self.sel))
+            if any(self.can_delete(self.instance(k_)) for k_ in self.selected()):
+                menu.addAction(tr("sel.delete_n", n=len(self.selected())) if self.sel_extra else
+                               tr("sel.remove_placed") if I.get("placed") else tr("sel.delete"), self.delete_selected)
+            if self.duplicator is not None:
+                menu.addAction(tr("sel.duplicate"), self.duplicate_selected)
+            menu.addAction(tr("sel.ground"), self.drop_to_ground)
+            menu.addAction(tr("sel.linked"), self.select_linked)
             menu.addAction(tr("sel.reset"), self.reset_selected)
             menu.addAction(tr("sel.deselect"), lambda: self.select(None))
+            menu.addSeparator()
+        if self.creator is not None and self.instances() and any(J.get("kind") == "sdk" for J in self.instances()[:50]):
+            if getattr(self, "brush_request", None) is not None:
+                act = menu.addAction(tr("br.menu"), lambda: self.brush_request(self.brush is None))
+                act.setCheckable(True)
+                act.setChecked(self.brush is not None)
+            at = self.drop_point(e.pos().x(), e.pos().y())
+            sub = menu.addMenu(tr("mk.create"))
+            for kind_ in ("light", "glow", "way", "restrictor", "graph_point", "portal", None, "ai_fill", "ai_erase"):
+                if kind_ is None:
+                    sub.addSeparator()
+                    continue
+                sub.addAction(tr("mk." + kind_), lambda k_=kind_, p_=at: self.creator(k_, p_))
             menu.addSeparator()
         a = menu.addAction(tr("sel.export", n=len(self.edited)), self.exportRequested.emit)
         a.setEnabled(bool(self.edited))
@@ -2190,13 +3532,23 @@ void main() {
                 self.act = vi
                 self.update()
             if e.button() == Qt.MouseButton.LeftButton:
-                for poly, face in self._cube_hits.get(vi, []):
-                    if poly.containsPoint(pos, Qt.FillRule.OddEvenFill):
-                        self.view_face(vi, face)
-                        return
+                hit = self._cube_at(vi, pos)
+                if hit is not None:
+                    key, label = hit
+                    if isinstance(key, str):
+                        self.turn_view(vi, key)
+                    elif label is not None:
+                        self.view_face(vi, label)
+                    else:
+                        self.view_dir(vi, key)
+                    return
                 lab = self._label_hits.get(vi)
                 if lab is not None and lab.contains(pos):
                     self.toggle_ortho(vi)
+                    return
+                if self.brush is not None and not (e.modifiers() & Qt.KeyboardModifier.AltModifier):
+                    self._brush_dab(pos.x(), pos.y(), first=True)
+                    self._painting = True
                     return
                 g = self._gizmo_at(vi, pos)
                 if g is not None:
@@ -2209,6 +3561,13 @@ void main() {
         self._press = pos
 
     def mouseReleaseEvent(self, e):
+        if getattr(self, "_painting", False):
+            self._painting = False
+            if self.brush_done is not None and self._paint is not None:
+                self.brush_done(self._paint.get("touched", set()))
+            self.update_export_btn()
+            self.sceneEdited.emit()
+            return
         if self._split_drag:
             self._split_drag = None
             self._split_cursor(self._divider_at(e.position().x(), e.position().y()))
@@ -2221,7 +3580,11 @@ void main() {
         if press is not None and e.button() == Qt.MouseButton.LeftButton and self.mode == "fly" and \
                 (e.position() - press).manhattanLength() < 4:
             hit = self.pick_at(e.position().x(), e.position().y())     # a click, not a drag: select
-            self.select(hit[0] if hit and hit[0] >= 0 else None)
+            mods = e.modifiers()
+            add = bool(mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier))
+            if add and not (hit and hit[0] >= 0):
+                return                                                  # Ctrl+click on nothing: keep the selection
+            self.select(hit[0] if hit and hit[0] >= 0 else None, add=add)
 
     def mouseMoveEvent(self, e):
         if self._split_drag:
@@ -2234,9 +3597,24 @@ void main() {
             return
         if self._op is None and self._last is None:
             self._split_cursor(self._divider_at(e.position().x(), e.position().y()))
+            if self.mode == "fly":                   # the cube's part under the mouse lights up
+                vi = self._view_at(e.position().x(), e.position().y())
+                hit = self._cube_at(vi, e.position())
+                hv = (vi, hit[0]) if hit else None
+                if hv != getattr(self, "_cube_hover", None):
+                    self._cube_hover = hv
+                    self.update()
         if self._op is not None:
             self._op_update(e.position())
             return
+        if self.brush is not None and self.mode == "fly":
+            if getattr(self, "_painting", False):
+                self._brush_dab(e.position().x(), e.position().y())
+                return
+            hit = self._terrain_hit(e.position().x(), e.position().y()) if self._last is None else None
+            if hit is not None:
+                self._brush_at = hit
+                self.update()
         if self._last is None:
             return
         d = e.position() - self._last
@@ -2330,11 +3708,29 @@ void main() {
             if k == K.Key_Escape:
                 self.select(None)
                 return
-            if k == K.Key_Delete and (self.instance() or {}).get("placed"):
-                self.remove_placed(self.sel)
+            if k == K.Key_Delete:
+                self.delete_selected()
+                return
+            if k == K.Key_D and e.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                self.duplicate_selected()
+                return
+            if k == K.Key_End:
+                self.drop_to_ground()
+                return
+            if k == K.Key_L:
+                self.select_linked()
+                return
+            if k == K.Key_Insert and self.way_ops is not None and (self.instance() or {}).get("way_info") is not None:
+                self.way_ops("add")
                 return
         if k == K.Key_Z and e.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            self.undo_last()
+            if e.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                self.redo_last()
+            else:
+                self.undo_last()
+            return
+        if k == K.Key_Y and e.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self.redo_last()
             return
         if k in (K.Key_BracketLeft, K.Key_BracketRight):
             self.set_speed(self.speed * (1.25 if k == K.Key_BracketRight else 0.8))

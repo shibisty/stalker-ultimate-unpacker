@@ -13,7 +13,7 @@ import numpy as np
 
 VERTEX = np.dtype([("p", "<f4", 3), ("n", "u1", 4), ("uv", "<f4", 2), ("uv2", "<f4", 2), ("l", "u1", 4)])   # 36 bytes
 AREF_RE = re.compile(r"aref|leaf|flora|tree|fence|setka|grate|grid|wire|details|hair|lod", re.I)
-BLEND_RE = re.compile(r"glass|window|water|glow|flare|selflight_t|trans(?!f)|puddle|decal|wallmark", re.I)
+BLEND_RE = re.compile(r"glass|window|water|glow|flare|selflight_t|trans(?!f)|puddle|decal|wallmark|\$collision|\$zone", re.I)
 HIDE_RE = re.compile(r"(^|[\\/])(prop_fake|fake|sun_|nosun|black$|pfx_)|\$null|\$shadow", re.I)
 GRID_FROM = 300.0      # a scene wider than this (metres) gets a grid of cells
 CELL_MIN, CELLS_MAX = 32.0, 32
@@ -105,7 +105,11 @@ def build(meshes, instances=None):
               (layers[1:4] if len(layers) == 4 else ["", "", ""])
         if layers:
             tex[2] = layers[0]
-        batches.append({"tex": tex, "kind": kind, "lit": "light" in m, "grass": bool(m.get("grass")),
+        tint = None
+        if (m.get("shader") or "").startswith("$zone:"):          # anomalies, radiation...: colour and see-through
+            from ..core import zones as _z
+            tint = _z.color_of(m["shader"][6:])
+        batches.append({"tint": tint, "zkind": (m.get("shader") or "")[6:] if tint is not None else None, "tex": tex, "kind": kind, "lit": "light" in m, "grass": bool(m.get("grass")),
                         "lm_sun": 1.0 if m.get("lm_sun", True) else 0.0, "dscale": float(m.get("dscale") or 1.0),
                         "dmode": 2 if (len(layers) == 4 and tex[3]) else 1 if tex[2] else 0,
                         "first": ebase, "count": len(idx) * 3, "vfirst": vbase, "vcount": n,
@@ -149,8 +153,9 @@ def near_cells(eye, boxes, dist):
     return (d * d).sum(1) <= dist * dist
 
 
-def pick(scene, origin, direction, max_t=1e9):
-    """-> (t, triangle, instance) of the nearest triangle hit by the ray, or None. Grass is not hit."""
+def pick(scene, origin, direction, max_t=1e9, skip=None, only=None):
+    """-> (t, triangle, instance) of the nearest triangle hit by the ray, or None. Grass is not hit.
+    skip: instance ids not hit; only: hit nothing but these."""
     o, d = np.asarray(origin, np.float64), np.asarray(direction, np.float64)
     d = d / (np.linalg.norm(d) or 1)
     boxes = scene["boxes"]
@@ -185,6 +190,12 @@ def pick(scene, origin, direction, max_t=1e9):
             v = (qv @ d) * inv_det
             t = (e2 * qv).sum(1) * inv_det
             good = ok & (u >= 0) & (v >= 0) & (u + v <= 1) & (t > 1e-4) & (t < best[0])
+            if skip is not None or only is not None:
+                ti = scene["tri_inst"][tt]
+                if skip is not None:
+                    good &= ~np.isin(ti, skip)
+                if only is not None:
+                    good &= np.isin(ti, only)
             if good.any():
                 j = np.nonzero(good)[0][np.argmin(t[good])]
                 best = (float(t[j]), int(tt[j]))

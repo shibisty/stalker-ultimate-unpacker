@@ -187,7 +187,15 @@ def read_object(data):
                     ids = np.frombuffer(data, "<i4", k, p + 4)
                     p += 4 + 4 * k
                     surf[ids] = names.get(nm, 0)
-            meshes.append({"name": name, "pos": pos, "faces": faces, "refs": refs, "uv": uvc, "surface": surf})
+            nor = None
+            if EMESH["normals"] in mc:          # IX-Ray: a normal per face corner, x and z negated
+                o3, s3 = mc[EMESH["normals"]]
+                if s3 >= nf * 36:
+                    nor = np.frombuffer(data, "<f4", nf * 9, o3).reshape(nf, 3, 3).copy()
+                    nor[:, :, 0] *= -1
+                    nor[:, :, 2] *= -1
+            meshes.append({"name": name, "pos": pos, "faces": faces, "refs": refs, "uv": uvc, "surface": surf,
+                           "corner_nor": nor})
     return {"flags": flags, "surfaces": surfaces, "meshes": meshes}
 
 
@@ -233,7 +241,13 @@ def parse_ltx(text):
             v = v.lstrip()
             if v.startswith('"'):
                 body = v
-                while not (len(body) > 1 and body.rstrip().endswith('"')) and i < len(lines):
+                if v.rstrip() == '"' and i < len(lines) and lines[i].strip().replace(" ", "") == '"=':
+                    # a file an older version saved: a quoted value of blank lines was cut at its first line and
+                    # its closing quote became a key - put back as an empty value
+                    cur[k.strip()] = '""'
+                    i += 1
+                    continue
+                while not (len(body.rstrip()) > 1 and body.rstrip().endswith('"')) and i < len(lines):
                     body += "\n" + lines[i]
                     i += 1
                 cur[k.strip()] = body.rstrip()
@@ -278,6 +292,8 @@ def level_ltx(level_name, guid_pair, camera=None):
     L.w("guid", "guid_g1", guid_pair[1])
     L.w("level_tag", "owner", "stalker_unpacker")
     L.w("level_tag", "create_time", int(time.time()))
+    L.w("level_tag", "material_ids", 1)     # surfaces name game materials by their ID (see read_gamemtl)
+    L.w("level_tag", "xrlc_pick", 2)        # xrLC shaders picked so that they cast shadows (see decompile._pick_xrlc)
     hpb, pos = camera or ((0.0, 0.0, 0.0), (0.0, 10.0, 0.0))
     L.w("camera", "hpb", fvec(hpb))
     L.w("camera", "pos", fvec(pos))
@@ -306,15 +322,22 @@ def read_xrlc_shaders(data):
     return out
 
 
-def read_gamemtl_names(data):
-    """gamemtl.xr: the materials in their order (level.cform stores this index)."""
+def read_gamemtl(data):
+    """gamemtl.xr: {material ID: name}. level.cform stores the ID (SoC escape has IDs past the count of materials)."""
+    import struct as _st
     top = chunks(data)
     if 0x1002 not in top:
-        return []
+        return {}
     o, s = top[0x1002]
-    names = []
+    out = {}
     for _c, mo, ms in chunk_list(data, o, o + s):
         mc = chunks(data, mo, mo + ms)
         if 0x1000 in mc:
-            names.append(_cstr(data, mc[0x1000][0] + 4)[0])
-    return names
+            a = mc[0x1000][0]
+            out[_st.unpack_from("<I", data, a)[0]] = _cstr(data, a + 4)[0]
+    return out
+
+
+def read_gamemtl_names(data):
+    """gamemtl.xr: the materials' names in file order."""
+    return list(read_gamemtl(data).values())

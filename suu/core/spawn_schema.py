@@ -122,14 +122,17 @@ def motion(r):
 
 def cform(r):
     n = r.u8()
+    r.extra.setdefault("shapes_at", [])
     for _ in range(n):
         t = r.u8()
+        rec = {"type": t, "at": r.p, "i": len(r.out)}   # where its numbers are: in the packet, among the values
         if t == 0:
             r.shapes.append((0, r.v3(), r.f()))
         elif t == 1:
             r.shapes.append((1, [r.v3() for _ in range(4)]))
         else:
             raise Fail("bad shape")
+        r.extra["shapes_at"].append(rec)
 
 
 def ph_skeleton(r):
@@ -165,10 +168,10 @@ def alife_object(r):
     if v > 49:
         r.u32()
     if v > 57:
-        r.extra["ini_at"] = r.p                 # custom data (logic): the spawner clears it in a copy
+        r.extra["ini_at"], r.extra["ini_i"] = r.p, len(r.out)   # custom data (logic): a copy gets none
         r.sz()
     if v > 61:
-        r.extra["story_at"] = r.p               # story id: unique in the game, a copy gets none
+        r.extra["story_at"], r.extra["story_i"] = r.p, len(r.out)   # story id: unique in the game, a copy none
         r.u32()
     if v > 111:
         r.extra["spawn_story_at"] = r.p
@@ -207,7 +210,9 @@ def level_changer(r):
     if r.v < 34:
         r.u32(), r.u32()
     else:
+        r.extra["next_graph_at"] = r.p           # graph point of the destination (a global number)
         r.extra["next_graph"] = r.u16()
+        r.extra["next_node_at"] = r.p           # node of the destination on the other level
         r.u32(), r.f(), r.f(), r.f()
         if r.v <= 53:
             r.f()
@@ -271,6 +276,7 @@ def hanging_lamp(r):
         if v > 44:
             r.f()
     else:
+        r.extra["lamp_at"], r.extra["lamp_i"] = r.p, len(r.out)   # main colour, brightness, animator, range
         r.u32(), r.f(), r.sz(), r.f(), r.u16(), r.sz(), r.sz(), r.f()
     if v > 55:
         r.f(), r.f(), r.f(), r.sz(), r.sz(), r.sz(), r.f(), r.sz(), r.f()
@@ -461,7 +467,8 @@ def trader(r):
 def anomaly_zone(r):
     space_restrictor(r)
     v = r.v
-    r.f()
+    r.extra["max_power_at"], r.extra["max_power_i"] = r.p, len(r.out)
+    r.extra["max_power"] = r.f()
     if v < 113:
         r.f(), r.u32()
     if 66 < v < 118:
@@ -478,14 +485,18 @@ def anomalous_zone(r):
     anomaly_zone(r)
     v = r.v
     if v > 21:
-        r.f()
+        r.extra["offline_radius"] = r.f()      # m_offline_interactive_radius: the area of its artefacts
         if v < 113:
             r.f()
             for _ in range(r.u16()):
                 r.sz()
                 r.f() if v > 26 else r.u32()
     if v > 25:
-        r.u16(), r.u32()
+        r.extra["art_count_at"] = r.p          # m_artefact_spawn_count (u16), m_artefact_position_offset (u32)
+        r.extra["art_count_i"] = len(r.out)
+        r.extra["art_count"] = r.u16()
+        r.extra["art_offset_at"] = r.p
+        r.u32()
     if 27 < v < 67:
         r.u32()
     if 38 < v < 113:
@@ -907,6 +918,8 @@ def classify(b, p, end, section=""):
                 break
     if not fits:
         raise Fail("no class reads this packet")
+    for _n, _o, _s, ex in fits:
+        ex["head_n"] = len(head)                 # values of the header before the state's (indices in "*_i")
     for rx, names in HINTS:
         if rx.search(section.lower()):
             for name, out, sh, ex in fits:

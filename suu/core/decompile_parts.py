@@ -16,7 +16,7 @@ from .ogf import chunks as ogf_chunks
 
 CLS_GLOW, CLS_LIGHT, CLS_WAY, CLS_SECTOR, CLS_PORTAL, CLS_AIMAP = 1, 3, 7, 8, 9, 13
 D3D_POINT, D3D_SPOT, D3D_DIRECTIONAL = 1, 2, 3
-FL_AFFECT_DYNAMIC = 2
+FL_AFFECT_STATIC, FL_AFFECT_DYNAMIC = 1, 2
 
 
 def _custom(L, sect, clsid, name, pos=(0, 0, 0), rot=(0, 0, 0), scale=(1, 1, 1)):
@@ -33,6 +33,44 @@ def _cstr(b, p):
     return b[p:e].decode("cp1251", "replace"), e + 1
 
 
+def light_object(L, sect, name, pos, rot=(0.0, 0.0, 0.0), typ=D3D_POINT, color=(1.0, 1.0, 1.0), brightness=1.0,
+                 rng=8.0, att=(1.0, 0.0, 0.0), cone=0.0, control=0, flags=None):
+    """One lamp as a light.part object."""
+    _custom(L, sect, CLS_LIGHT, name, pos, rot)
+    L.w(sect, "version", 0x11)
+    L.w(sect, "type", typ)
+    L.w(sect, "color", ",".join(f"{c:f}" for c in (*color[:3], 1.0)))
+    L.w(sect, "brightness", f"{brightness:f}")
+    L.w(sect, "range", f"{rng:f}")
+    L.w(sect, "attenuation0", f"{att[0]:f}")
+    L.w(sect, "attenuation1", f"{att[1]:f}")
+    L.w(sect, "attenuation2", f"{att[2]:f}")
+    L.w(sect, "cone", f"{cone:f}")
+    L.w(sect, "virtual_size", "0.000000")
+    L.w(sect, "use_in_d3d", "on")
+    L.w(sect, "light_flags", FL_AFFECT_DYNAMIC | FL_AFFECT_STATIC if flags is None else flags)
+    L.w(sect, "light_control", control)
+    L.w(sect, "anim_ref_name", "")
+    L.w(sect, "fallof_texture", "")
+
+
+def glow_object(L, sect, name, pos, radius=1.0, shader="effects\\glow", texture=""):
+    _custom(L, sect, CLS_GLOW, name, pos)
+    L.w(sect, "version", 0x12)
+    L.w(sect, "radius", f"{radius:f}")
+    L.w(sect, "shader_name", shader)
+    L.w(sect, "texture_name", texture)
+    L.w(sect, "flags", 0)
+
+
+def lamp_key(r, nd=4):
+    """What makes a chunk-6 record the lamp it is: controller, type, colour, place, direction, range, attenuation,
+    cone. The rest (diffuse alpha, specular, ambient, falloff) is whatever xrLC's memory held. -> tuple"""
+    ci = struct.unpack_from("<II", r, 0)
+    fl = struct.unpack_from("<3f", r, 8) + struct.unpack_from("<7f", r, 56) + struct.unpack_from("<5f", r, 88)
+    return ci + tuple(round(v, nd) for v in fl)
+
+
 def lights(level_data, g):
     """chunk 6: u32 controller + D3DLIGHT9 (type, diffuse, specular, ambient, position, direction, range, falloff,
     attenuation 0-2, theta, phi) -> light.part"""
@@ -40,8 +78,19 @@ def lights(level_data, g):
     L = sdk.part_ltx(g)
     n = 0
     controls = {"$static": 0, "$hemi": 1, "$sun": 2}
-    for q in range(0, len(top.get(6, b"")) - 107, 108):
-        b = top[6]
+    b = top.get(6, b"")
+    rest = [b[q:q + 108] for q in range(0, len(b) - 107, 108)
+            if struct.unpack_from("<I", b, q + 4)[0] != D3D_DIRECTIONAL]
+    first = {}                                # xrLC wrote each lamp twice (SoC escape: 40 records, 20 lamps)
+    twins = {}
+    for i, r in enumerate(rest):
+        k = lamp_key(r)
+        if k in first:
+            twins.setdefault(first[k], []).append(i)
+        else:
+            first[k] = i
+    ri = -1
+    for q in range(0, len(b) - 107, 108):
         ctl, typ = struct.unpack_from("<II", b, q)
         diffuse = struct.unpack_from("<4f", b, q + 8)
         pos = struct.unpack_from("<3f", b, q + 56)
@@ -49,26 +98,16 @@ def lights(level_data, g):
         rng, _falloff, a0, a1, a2, _theta, phi = struct.unpack_from("<7f", b, q + 80)
         if typ == D3D_DIRECTIONAL:
             continue                       # the sun: the level's weather has it
+        ri += 1
+        if first.get(lamp_key(rest[ri]), ri) != ri:
+            continue                       # the same lamp again: one object, its records in suu_twins
         sect = f"object_{n}"
         # direction -> heading / pitch (a spot points along its matrix's k axis)
         h = float(np.arctan2(-d[0], d[2])) if np.linalg.norm(d[[0, 2]]) > 1e-6 else 0.0
         p = float(np.arcsin(np.clip(d[1], -1, 1))) if np.linalg.norm(d) > 1e-6 else 0.0
-        _custom(L, sect, CLS_LIGHT, f"light_{n}", pos, (p, h, 0.0))
-        L.w(sect, "version", 0x11)
-        L.w(sect, "type", typ)
-        L.w(sect, "color", ",".join(f"{c:f}" for c in (*diffuse[:3], 1.0)))
-        L.w(sect, "brightness", "1.000000")
-        L.w(sect, "range", f"{rng:f}")
-        L.w(sect, "attenuation0", f"{a0:f}")
-        L.w(sect, "attenuation1", f"{a1:f}")
-        L.w(sect, "attenuation2", f"{a2:f}")
-        L.w(sect, "cone", f"{phi:f}")
-        L.w(sect, "virtual_size", "0.000000")
-        L.w(sect, "use_in_d3d", "on")
-        L.w(sect, "light_flags", FL_AFFECT_DYNAMIC)
-        L.w(sect, "light_control", ctl)
-        L.w(sect, "anim_ref_name", "")
-        L.w(sect, "fallof_texture", "")
+        light_object(L, sect, f"light_{ri}", pos, (p, h, 0.0), typ, diffuse[:3], 1.0, rng, (a0, a1, a2), phi, ctl)
+        if ri in twins:
+            L.w(sect, "suu_twins", ",".join(str(t) for t in twins[ri]))
         if ctl not in controls.values():
             controls[f"control_{ctl}"] = ctl
         n += 1
@@ -80,6 +119,100 @@ def lights(level_data, g):
     for name, i in controls.items():
         L.w("lcontrols", name, i)
     return L, n
+
+
+def lights_chunk(old6, part_text):
+    """Level chunk 6 again from light.part: the sun as it was, then each light of the part - the record it was
+    decompiled from (light_N: the N-th one that is not the sun) with the part's place, direction, colour, range and
+    attenuation. Lights deleted in the scene are not in the part any more.
+
+    The original levels hold each lamp twice (identical records). A light decompiled now is one object with the
+    other record's number in suu_twins and is written once per record. A part decompiled before that has two
+    objects for such a lamp: a change made to either goes to both, and deleting either deletes the lamp. -> bytes"""
+    recs = [old6[q:q + 108] for q in range(0, len(old6) - 107, 108)] if old6 else []
+    suns = [r for r in recs if struct.unpack_from("<I", r, 4)[0] == D3D_DIRECTIONAL]
+    rest = [r for r in recs if struct.unpack_from("<I", r, 4)[0] != D3D_DIRECTIONAL]
+    if not part_text:
+        return old6 or b""
+    vec = lambda v: [float(x) for x in v.split(",")]  # noqa: E731
+    built = []                                    # [(record index or -1, bytes, twins)]
+    for sect, o in sdk.parse_ltx(part_text).items():
+        if not sect.startswith("object_") or sect.count("_") != 1 or "position" not in o:
+            continue
+        nm = o.get("name", "")
+        i = int(nm.split("_")[1]) if nm.startswith("light_") and nm.split("_")[1].isdigit() else -1
+        if 0 <= i < len(rest):
+            r = bytearray(rest[i])
+        else:                                     # a light the compiled level did not have: from the part alone
+            i = -1
+            r = bytearray(108)
+            struct.pack_into("<II", r, 0, int(o.get("light_control", 0) or 0), int(o.get("type", D3D_POINT) or D3D_POINT))
+            struct.pack_into("<f", r, 20, 1.0)
+        try:
+            struct.pack_into("<3f", r, 56, *vec(o["position"]))
+            p_, h_, _b = vec(o.get("rotation", "0,0,0"))
+            struct.pack_into("<3f", r, 68, -np.sin(h_) * np.cos(p_), np.sin(p_), np.cos(h_) * np.cos(p_))
+            if "color" in o:
+                c = vec(o["color"])
+                br = float(o.get("brightness", 1) or 1)
+                struct.pack_into("<3f", r, 8, c[0] * br, c[1] * br, c[2] * br)     # its alpha as it was
+            for key, at in (("range", 80), ("attenuation0", 88), ("attenuation1", 92), ("attenuation2", 96), ("cone", 104)):
+                if key in o:
+                    struct.pack_into("<f", r, at, float(o[key]))
+        except (ValueError, KeyError, IndexError):
+            pass
+        tw = [int(t) for t in str(o.get("suu_twins", "")).split(",") if t.strip().isdigit()] if i >= 0 else []
+        built.append([i, bytes(r), tw])
+    # an older part: identical records as separate objects -> keep them the same lamp
+    groups = {}
+    for k, r in enumerate(rest):
+        groups.setdefault(lamp_key(r), []).append(k)
+    by_rec = {b[0]: b for b in built if b[0] >= 0}
+    drop = set()
+    for members in groups.values():
+        if len(members) < 2 or any(m in b[2] for b in built for m in members):
+            continue
+        here = [by_rec[m] for m in members if m in by_rec]
+        if len(here) < len(members):              # one of them deleted: the lamp is deleted
+            drop.update(m for m in members)
+            continue
+        changed = [b for b in here if lamp_key(b[1], 3) != lamp_key(rest[b[0]], 3)]
+        if changed:
+            for b in here:
+                b[1] = changed[0][1]
+    out = list(suns)
+    for i, r, tw in built:
+        if i in drop:
+            continue
+        out.extend([r] * (1 + len([t for t in tw if 0 <= t < len(rest)])))
+    return b"".join(out)
+
+
+def glows_chunk(old7, part_text):
+    """Level chunk 7 again from glow.part: glow_N is the N-th record (its shader kept), with the part's place and
+    radius; glows deleted in the scene are not in the part. -> bytes"""
+    recs = [old7[q:q + 18] for q in range(0, len(old7) - 17, 18)] if old7 else []
+    if not part_text:
+        return old7 or b""
+    out = []
+    for sect, o in sdk.parse_ltx(part_text).items():
+        if not sect.startswith("object_") or sect.count("_") != 1 or "position" not in o:
+            continue
+        nm = o.get("name", "")
+        i = int(nm.split("_")[1]) if nm.startswith("glow_") and nm.split("_")[1].isdigit() else -1
+        if 0 <= i < len(recs):
+            r = bytearray(recs[i])
+        elif recs:                                # a new glow: the shader of the level's first one
+            r = bytearray(recs[0])
+        else:
+            continue
+        try:
+            struct.pack_into("<3f", r, 0, *[float(x) for x in o["position"].split(",")])
+            struct.pack_into("<f", r, 12, float(o.get("radius", struct.unpack_from("<f", r, 12)[0])))
+        except ValueError:
+            pass
+        out.append(bytes(r))
+    return b"".join(out)
 
 
 def glows(level_data, shaders, g):
@@ -209,6 +342,27 @@ def patrol_paths(allspawn):
     return out
 
 
+def way_object(L, sect, p):
+    """One patrol path {"name", "points": [(name, pos, flags, node, gv)], "ids", "edges"} as a way.part object."""
+    _custom(L, sect, CLS_WAY, p["name"], p["points"][0][1])
+    L.w(sect, "version", 0x13)
+    L.w(sect, "wp_count", len(p["points"]))
+    index = {v: i for i, v in enumerate(p["ids"])}
+    for i, (pn, pos, flags, _node, _gv) in enumerate(p["points"]):
+        L.w(sect, f"wp_{i}_pos", sdk.fvec(pos))
+        L.w(sect, f"wp_{i}_flags", flags)
+        L.w(sect, f"wp_{i}_selected", "off")
+        L.w(sect, f"wp_{i}_name", pn)
+    links = {}
+    for a, b, w in p["edges"]:
+        if a in index and b in index:
+            links.setdefault(index[a], []).append((index[b], w))
+    for a in sorted(links):
+        for k, (b, w) in enumerate(links[a]):
+            L.w(sect, f"link_wp_{a:4d}_{k:4d}", f"{float(b):f},{w:f}")
+    L.w(sect, "type", 0)
+
+
 def ways(paths, on_level, g):
     """Patrol paths -> way.part. on_level(path) tells which belong to this level."""
     L = sdk.part_ltx(g)
@@ -216,24 +370,7 @@ def ways(paths, on_level, g):
     for p in paths:
         if not p["points"] or not on_level(p):
             continue
-        sect = f"object_{n}"
-        _custom(L, sect, CLS_WAY, p["name"], p["points"][0][1])
-        L.w(sect, "version", 0x13)
-        L.w(sect, "wp_count", len(p["points"]))
-        index = {v: i for i, v in enumerate(p["ids"])}
-        for i, (pn, pos, flags, _node, _gv) in enumerate(p["points"]):
-            L.w(sect, f"wp_{i}_pos", sdk.fvec(pos))
-            L.w(sect, f"wp_{i}_flags", flags)
-            L.w(sect, f"wp_{i}_selected", "off")
-            L.w(sect, f"wp_{i}_name", pn)
-        links = {}
-        for a, b, w in p["edges"]:
-            if a in index and b in index:
-                links.setdefault(index[a], []).append((index[b], w))
-        for a in sorted(links):
-            for k, (b, w) in enumerate(links[a]):
-                L.w(sect, f"link_wp_{a:4d}_{k:4d}", f"{float(b):f},{w:f}")
-        L.w(sect, "type", 0)
+        way_object(L, f"object_{n}", p)
         n += 1
     L.w("main", "objects_count", n)
     L.w("main", "version", 0)

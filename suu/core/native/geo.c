@@ -21,6 +21,8 @@ typedef struct {
     int nx, nz;
     uint32_t *start;       /* nx*nz+1 */
     uint32_t *items;       /* triangle ids by column */
+    float *ylo, *yhi;      /* per column: lowest and highest point of its triangles */
+    float ytop;
 } Grid;
 
 API void *geo_create(const float *v, const uint32_t *t, uint32_t nt, float x0, float z0, float cell, int nx, int nz)
@@ -57,6 +59,30 @@ API void *geo_create(const float *v, const uint32_t *t, uint32_t nt, float x0, f
         }
     }
     free(count);
+    g->ylo = (float *)malloc((size_t)nx * nz * sizeof(float));
+    g->yhi = (float *)malloc((size_t)nx * nz * sizeof(float));
+    g->ytop = -INFINITY;
+    if (g->ylo && g->yhi) {
+        for (size_t k = 0; k < (size_t)nx * nz; ++k) { g->ylo[k] = INFINITY; g->yhi[k] = -INFINITY; }
+        for (i = 0; i < nt; ++i) {
+            const float *a = v + 3 * t[3 * i], *b = v + 3 * t[3 * i + 1], *c = v + 3 * t[3 * i + 2];
+            float lx = fminf(a[0], fminf(b[0], c[0])), hx = fmaxf(a[0], fmaxf(b[0], c[0]));
+            float lz = fminf(a[2], fminf(b[2], c[2])), hz = fmaxf(a[2], fmaxf(b[2], c[2]));
+            float ly = fminf(a[1], fminf(b[1], c[1])), hy = fmaxf(a[1], fmaxf(b[1], c[1]));
+            int ix0 = (int)floorf((lx - x0) / cell), ix1 = (int)floorf((hx - x0) / cell);
+            int iz0 = (int)floorf((lz - z0) / cell), iz1 = (int)floorf((hz - z0) / cell);
+            if (ix0 < 0) ix0 = 0; if (iz0 < 0) iz0 = 0; if (ix1 >= nx) ix1 = nx - 1; if (iz1 >= nz) iz1 = nz - 1;
+            if (hy > g->ytop) g->ytop = hy;
+            for (int x = ix0; x <= ix1; ++x)
+                for (int z = iz0; z <= iz1; ++z) {
+                    size_t k = (size_t)z * nx + x;
+                    if (ly < g->ylo[k]) g->ylo[k] = ly;
+                    if (hy > g->yhi[k]) g->yhi[k] = hy;
+                }
+        }
+    } else {
+        free(g->ylo); free(g->yhi); g->ylo = g->yhi = 0;
+    }
     return g;
 }
 
@@ -64,7 +90,7 @@ API void geo_free(void *p)
 {
     Grid *g = (Grid *)p;
     if (!g) return;
-    free(g->start); free(g->items); free(g);
+    free(g->start); free(g->items); free(g->ylo); free(g->yhi); free(g);
 }
 
 /* Moller-Trumbore; cull: only faces whose front looks at the ray (counter-clockwise in X-Ray's left-handed space
@@ -129,16 +155,23 @@ API void geo_cast(const void *p, int n, const float *o, const float *d, const fl
             float tdz = fabsf(dz) > 1e-12f ? fabsf(1.f / dz) : INFINITY;
             float tnx = fabsf(dx) > 1e-12f ? ((dx > 0 ? (ix + 1 - fx) : (ix - fx)) / dx) : INFINITY;
             float tnz = fabsf(dz) > 1e-12f ? ((dz > 0 ? (iz + 1 - fz) : (iz - fz)) / dz) : INFINITY;
+            float tcur = t0;
             for (;;) {
                 size_t k = (size_t)iz * g->nx + ix;
-                for (uint32_t j = g->start[k]; j < g->start[k + 1]; ++j) {
-                    uint32_t id = g->items[j];
-                    if (hit_tri(g, id, O, D, best, cull, &th)) {
-                        best = th; best_id = (int32_t)id;
-                        if (any) goto done;
+                float tnext = tnx < tnz ? tnx : tnz;
+                float ya = O[1] + D[1] * tcur, yb = O[1] + D[1] * (tnext < best ? tnext : best);
+                float ylo = fminf(ya, yb) - 1e-3f, yhi = fmaxf(ya, yb) + 1e-3f;
+                if (!g->ylo || (ylo <= g->yhi[k] && yhi >= g->ylo[k])) {
+                    for (uint32_t j = g->start[k]; j < g->start[k + 1]; ++j) {
+                        uint32_t id = g->items[j];
+                        if (hit_tri(g, id, O, D, best, cull, &th)) {
+                            best = th; best_id = (int32_t)id;
+                            if (any) goto done;
+                        }
                     }
                 }
-                float tnext = tnx < tnz ? tnx : tnz;
+                if (best_id < 0 && D[1] > 0 && ylo > g->ytop) break;   /* going up above everything */
+                tcur = tnext;
                 if (best_id >= 0 && best <= tnext) break;     /* nothing nearer in the next columns */
                 if (tnext > t1) break;
                 if (tnx < tnz) { ix += stx; tnx += tdx; if (ix < 0 || ix >= g->nx) break; }

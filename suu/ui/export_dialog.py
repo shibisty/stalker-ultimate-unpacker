@@ -15,8 +15,13 @@ def gamedata_root(path):
 
 
 class ExportDialog(QDialog):
-    def __init__(self, parent, vfs, ctx, instances, edited, edit=None, placer=None, note=""):
+    def __init__(self, parent, vfs, ctx, instances, edited, edit=None, placer=None, note="", base=None,
+                 removed_spawn=(), ways=(), patrols=None):
         super().__init__(parent)
+        self.removed_spawn = list(removed_spawn)   # names of spawn objects deleted in the scene
+        self.ways = list(ways)                     # artefact ways to add: [{"name", "points": [position]}]
+        self.patrols = patrols or {}               # patrol paths changed in the scene: {"set": [path], "drop": [name]}
+        self.base = base                     # export_base.LevelBase: files are read from the game's own ones
         self.edit = edit                     # LevelEdit: recomputed files (collision, AI grid, graph)
         self.setWindowTitle(tr("exp.title"))
         self.vfs, self.instances, self.edited = vfs, instances, edited
@@ -32,10 +37,27 @@ class ExportDialog(QDialog):
         self.placed = [I for I in (placer._placed_list() if placer is not None else [])
                        if I["placed"]["payload"].startswith("spawn")]
         self.props, self.objs = props, objs
-        self.files = ([self.rel_level] if props else []) + ([self.rel_spawn, self.rel_all] if objs or self.placed else [])
+        self.has_lvl = ((base.read(self.rel_spawn) if base is not None else None) is not None
+                        or self._vnode(self.rel_spawn) is not None)  # CS / CoP levels have none: all.spawn only
+        self.files = ([self.rel_level] if props else []) + ((([self.rel_spawn] if self.has_lvl else []) + [self.rel_all])
+                                                            if objs or self.placed else [])
+        if (self.ways or self.patrols.get("set") or self.patrols.get("drop")) and self.rel_all not in self.files:
+            self.files.append(self.rel_all)
         for rel in sorted(edit.out) if edit is not None else ():
             if rel not in self.files:
                 self.files.append(rel)
+        for rel in (((self.rel_all, self.rel_spawn) if self.has_lvl else (self.rel_all,)) if self.removed_spawn else ()):
+            if rel not in self.files:
+                self.files.append(rel)
+        self.restore = {}                    # base mode: earlier exports' files of this level no export writes now
+        if base is not None:
+            for rel in sorted(base.merged()):
+                if rel not in self.files:
+                    self.files.append(rel)
+            self.restore = base.stale([base.level_dir], self.files)
+            for rel in sorted(self.restore):
+                if rel not in self.files:
+                    self.files.append(rel)
         from_archive = any(self._vnode(f) is not None and self._vnode(f).archive is not None for f in self.files)
         disk_root = ""
         if node.disk and node.archive is None:
@@ -108,6 +130,8 @@ class ExportDialog(QDialog):
     def _read(self, rel):
         if self.edit is not None and rel in self.edit.out:
             return self.edit.out[rel]
+        if self.base is not None:
+            return self.base.read(rel)
         src = self.src.currentData()
         if src:
             p = os.path.join(src, *rel.split("/"))
@@ -145,6 +169,9 @@ class ExportDialog(QDialog):
     def build(self):
         """-> {relative path: bytes}"""
         out = {}
+        if self.base is not None:
+            out.update(self.base.merged())
+            out.update({rel: data for rel, data in self.restore.items() if data is not None})
         if self.edit is not None:
             out.update(self.edit.out)
         if self.props:
@@ -160,14 +187,72 @@ class ExportDialog(QDialog):
                 pos, hpb, _s = decompose(I["matrix"])
                 moves.append((I["obj"], tuple(map(float, pos)), (float(hpb[1]), float(hpb[0]), float(hpb[2]))))
             data = self._read(self.rel_spawn)
-            if data is None:
-                raise level_export.ExportError(self.rel_spawn + ": " + tr("exp.missing"))
-            out[self.rel_spawn] = spawn.export(data, self._match(spawn.level_spawn(data), moves))
+            if data is not None:
+                out[self.rel_spawn] = spawn.export(data, self._match(spawn.level_spawn(data), moves))
             data = self._read(self.rel_all)
             if data is not None:
                 out[self.rel_all] = spawn.export(data, self._match(spawn.all_spawn(data), moves))
         if self.placed and self.placer is not None:
             self._add_placed(out)
+        # zones edited in the scene or placed and edited: size, power, artefact count, type - into their packets
+        zedits = {self.instances[k]["name"]: self.instances[k] for k in self.objs
+                  if self.instances[k].get("zone_edit") or self.instances[k].get("spawn_edit")}
+        zedits.update({I["placed"]["name"]: I for I in self.placed if I.get("zone_edit") or I.get("spawn_edit")})
+        if zedits:
+            from ..core import spawner, zones
+
+            def fn(obj, pk):
+                I = zedits.get(obj["name"])
+                if I is None:
+                    return None
+                ze = I.get("zone_edit")
+                if ze:
+                    pk = spawner.zone_packet(pk, ze, zones.scaled(I["shapes"], ze.get("scale", 1.0)) if I.get("shapes") else [])
+                return spawner.edit_packet(pk, I.get("spawn_edit"))
+            data = out.get(self.rel_all) or self._read(self.rel_all)
+            if data:
+                data, n = spawner.map_all_spawn(data, fn)
+                if n:
+                    out[self.rel_all] = data
+            data = out.get(self.rel_spawn) or self._read(self.rel_spawn)
+            if data:
+                data, n = spawner.map_level_spawn(data, fn)
+                if n:
+                    out[self.rel_spawn] = data
+        # anomalies moved here or placed as a copy of another: their own artefact points (as xrAI makes them)
+        zone_names = [self.instances[k]["obj"]["name"] for k in self.objs if self.instances[k].get("obj")]
+        zone_names += [I["placed"]["name"] for I in self.placed]
+        if zone_names:
+            from ..core import spawner
+            data = out.get(self.rel_all) or self._read(self.rel_all)
+            if data is not None:
+                level_dir = self.rel_level.rsplit("/", 1)[0] + "/"
+                data, made = spawner.regen_artefacts(data, zone_names, lambda rel: out.get(rel) or self._read(rel),
+                                                     level_dir)
+                if made:
+                    out[self.rel_all] = data
+        ways = self.ways + (self.placer.tool_paths() if self.placer is not None and hasattr(self.placer, "tool_paths")
+                            else [])
+        if ways:                                  # anomal zones' artefact ways: patrol paths of all.spawn
+            from ..core import spawner
+            data = out.get(self.rel_all) or self._read(self.rel_all)
+            if data is not None:
+                level_dir = self.rel_level.rsplit("/", 1)[0] + "/"
+                out[self.rel_all] = spawner.set_patrol_paths(
+                    data, spawner.ways_to_paths(lambda rel: out.get(rel) or self._read(rel), level_dir, ways))
+        if self.patrols.get("set") or self.patrols.get("drop"):     # way points moved or deleted in the scene
+            from ..core import spawner
+            data = out.get(self.rel_all) or self._read(self.rel_all)
+            if data is not None:
+                out[self.rel_all] = spawner.set_patrol_paths(data, self.patrols.get("set", []), self.patrols.get("drop", []))
+        if self.removed_spawn:                    # spawn objects deleted in the scene
+            from ..core import spawner
+            data = out.get(self.rel_all) or self._read(self.rel_all)
+            if data is not None:
+                out[self.rel_all], _n = spawner.remove_all_spawn(data, self.removed_spawn)
+            data = out.get(self.rel_spawn) or self._read(self.rel_spawn)
+            if data:
+                out[self.rel_spawn], _n = spawner.remove_level_spawn(data, self.removed_spawn)
         return out
 
     def _add_placed(self, out):
@@ -202,7 +287,8 @@ class ExportDialog(QDialog):
             lvl = spawner.append_level_spawn(lvl, [pk for pk in packets
                                                    if spawn.packet(pk, 0, len(pk))["name"] not in have])
         out[self.rel_all] = all_data
-        out[self.rel_spawn] = lvl
+        if self.has_lvl:
+            out[self.rel_spawn] = lvl
 
     @staticmethod
     def _match(objs, moves):
@@ -221,9 +307,23 @@ class ExportDialog(QDialog):
 
     def _do(self):
         d = self.dst.text().strip()
+        from ..core import export_base
         try:
             files = self.build()
             written = []
+            man = export_base.Manifest(d) if os.path.isdir(d) or not os.path.exists(d) else None
+            removed = [rel for rel, data in self.restore.items() if data is None and rel not in files]
+            if self.base is not None and os.path.normcase(os.path.abspath(d)) != os.path.normcase(
+                    os.path.abspath(self.base.disk or "")):
+                removed = []                 # another folder: nothing of ours to take back there
+            if man is not None:
+                os.makedirs(d, exist_ok=True)
+                man.before_write(files)
+            for rel in removed:              # a file the game never had, written by an earlier export
+                p = os.path.join(d, *rel.split("/"))
+                if os.path.isfile(p):
+                    os.remove(p)
+                    written.append("− " + p)
             for rel, data in files.items():
                 p = os.path.join(d, *rel.split("/"))
                 os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -232,6 +332,8 @@ class ExportDialog(QDialog):
                 with open(p, "wb") as f:
                     f.write(data)
                 written.append(p)
+            if man is not None:
+                man.after_write(files, removed)
         except Exception as e:  # noqa: BLE001
             QMessageBox.warning(self, tr("exp.title"), tr("exp.failed", e=e))
             return

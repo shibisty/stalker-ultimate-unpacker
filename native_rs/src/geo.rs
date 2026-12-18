@@ -14,6 +14,9 @@ pub struct Grid {
     nz: i32,
     start: Vec<u32>,
     items: Vec<u32>,
+    ylo: Vec<f32>, // per column: the lowest and highest point of its triangles (a ray passing above or below skips them)
+    yhi: Vec<f32>,
+    ytop: f32,
 }
 
 pub const ANY: i32 = 1;
@@ -58,6 +61,21 @@ impl Grid {
                 }
             }
         }
+        let mut ylo = vec![f32::INFINITY; ncol];
+        let mut yhi = vec![f32::NEG_INFINITY; ncol];
+        let mut ytop = f32::NEG_INFINITY;
+        for (i, s) in spans.iter().enumerate() {
+            let y = |k: usize| v[t[i * 3 + k] as usize * 3 + 1];
+            let (lo, hi) = (y(0).min(y(1)).min(y(2)), y(0).max(y(1)).max(y(2)));
+            ytop = ytop.max(hi);
+            for z in s.2..=s.3 {
+                for x in s.0..=s.1 {
+                    let k = z as usize * nx as usize + x as usize;
+                    ylo[k] = ylo[k].min(lo);
+                    yhi[k] = yhi[k].max(hi);
+                }
+            }
+        }
         Grid {
             v,
             t,
@@ -68,6 +86,9 @@ impl Grid {
             nz,
             start,
             items,
+            ylo,
+            yhi,
+            ytop,
         }
     }
 
@@ -153,18 +174,28 @@ impl Grid {
         } else {
             inf
         };
+        let mut tcur = t0;
         loop {
             let k = iz as usize * self.nx as usize + ix as usize;
-            for &id in &self.items[self.start[k] as usize..self.start[k + 1] as usize] {
-                if let Some(t) = self.hit(id, o, d, best, cull) {
-                    best = t;
-                    best_id = id as i32;
-                    if any {
-                        return (best, best_id);
+            let tnext = tnx.min(tnz);
+            // the ray's heights inside this column; its triangles only if they overlap
+            let (ya, yb) = (o[1] + d[1] * tcur, o[1] + d[1] * tnext.min(best));
+            let (ylo, yhi) = (ya.min(yb) - 1e-3, ya.max(yb) + 1e-3);
+            if ylo <= self.yhi[k] && yhi >= self.ylo[k] {
+                for &id in &self.items[self.start[k] as usize..self.start[k + 1] as usize] {
+                    if let Some(t) = self.hit(id, o, d, best, cull) {
+                        best = t;
+                        best_id = id as i32;
+                        if any {
+                            return (best, best_id);
+                        }
                     }
                 }
             }
-            let tnext = tnx.min(tnz);
+            if best_id < 0 && d[1] > 0.0 && ylo > self.ytop {
+                break; // going up above everything
+            }
+            tcur = tnext;
             if (best_id >= 0 && best <= tnext) || tnext > t1 {
                 break;
             }

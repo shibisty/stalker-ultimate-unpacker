@@ -56,12 +56,19 @@ def _visual_tree(level_data):
     return sector_of
 
 
-def _pick_xrlc(lib, collision, vertex, rendering=True):
-    """The xrLC shader for what a surface does; the plain 'default' family first."""
+def _pick_xrlc(lib, collision, vertex, rendering=True, engine=""):
+    """The xrLC shader for what a surface does: one that casts shadows and does not light itself, then the plain
+    'default' family first (a leaf must not become def_selflight: no shadow, ambient 1)."""
+    names = {s["name"].lower() for s in lib}
+    e = engine.lower()
+    for pre, want in (("flora\\leaf", "flora\\leaf"), ("flora\\trunk", "flora\\trunk" if collision else "flora\\trunk_no_collision")):
+        if e.startswith(pre) and want in names and vertex:            # trees: the flora family (light through leaves)
+            return want
     best = None
     for s in lib:
         if s["collision"] == collision and s["rendering"] == rendering and s["vertex"] == vertex:
-            score = (s["name"] == "default", s["name"].startswith("def_shaders\\def_"), -len(s["name"]))
+            score = (s.get("cast_shadow", True) == rendering, s.get("ambient", 0.0) < 0.5,
+                     s["name"] == "default", s["name"].startswith("def_shaders\\def_"), -len(s["name"]))
             if best is None or score > best[0]:
                 best = (score, s["name"])
     if best:
@@ -201,7 +208,7 @@ def decompile(read, level_dir, out_root, progress=None):
     sector_of = _visual_tree(lv)
     shaders = r["shader_names"]
     lib = sdk.read_xrlc_shaders(read("shaders_xrlc.xr") or b"")
-    mtl_names = sdk.read_gamemtl_names(read("gamemtl.xr") or b"")
+    mtl_by_id = sdk.read_gamemtl(read("gamemtl.xr") or b"")
     cfd = read(level_dir + "level.cform")
     step(1, 6, "collision")
     if cfd is not None:
@@ -211,7 +218,7 @@ def decompile(read, level_dir, out_root, progress=None):
         cv = cfaces = mesh_cf = None
 
     def mtl_name(i):
-        return mtl_names[i] if 0 <= i < len(mtl_names) else "default"
+        return mtl_by_id.get(int(i), "default")      # level.cform keeps the material's ID
 
     obj_dir = os.path.join(out_root, "objects", "levels", name)
     os.makedirs(os.path.join(obj_dir, "mu"), exist_ok=True)
@@ -390,7 +397,7 @@ def decompile(read, level_dir, out_root, progress=None):
                 if len(mats):
                     mname = mtl_name(int(np.bincount(mats).argmax()))
             surfaces.append({"name": f"{os.path.basename(tex.replace(chr(92), '/')) or 'surface'}_{len(surfaces)}",
-                             "shader": sh or "default", "texture": tex, "xrlc": _pick_xrlc(lib, coll, True),
+                             "shader": sh or "default", "texture": tex, "xrlc": _pick_xrlc(lib, coll, True, engine=sh or ""),
                              "gamemtl": mname, "two_sided": False})
             P.append(p["pos0"])
             N.append(p["nor0"])

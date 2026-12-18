@@ -104,18 +104,52 @@ def _cells(ai, rects):
     return out
 
 
-def rebuild(ai, mesh, rects, free=(), progress=None):
+def tri_cells(ai, tris, margin=0.1):
+    """Cells of the grid whose square (grown by margin) the xz shadow of any of the triangles touches."""
+    tris = np.asarray(tris, np.float64).reshape(-1, 3, 3)[:, :, [0, 2]]
+    out = set()
+    c, h = ai.cell, 0.5 * ai.cell + margin
+    for t in tris:
+        lo, hi = t.min(0) - h, t.max(0) + h
+        a = np.arange(int(np.ceil((lo[0] - ai.lo[0]) / c)), int(np.floor((hi[0] - ai.lo[0]) / c)) + 1)
+        b = np.arange(int(np.ceil((lo[1] - ai.lo[2]) / c)), int(np.floor((hi[1] - ai.lo[2]) / c)) + 1)
+        a = a[(a >= 0) & (a < ai.columns)]
+        b = b[(b >= 0) & (b < ai.row)]
+        if not len(a) or not len(b):
+            continue
+        A_, B_ = np.meshgrid(a, b, indexing="ij")
+        cx = (A_ * c + ai.lo[0]).ravel()
+        cz = (B_ * c + ai.lo[2]).ravel()
+        ok = np.ones(len(cx), bool)
+        for i in range(3):           # separating axes: the edges' normals (the box's own axes passed above)
+            e = t[(i + 1) % 3] - t[i]
+            n = np.array([-e[1], e[0]])
+            if not n.any():
+                continue
+            pr = t @ n
+            mid = cx * n[0] + cz * n[1]
+            r = h * (abs(n[0]) + abs(n[1]))
+            ok &= (mid + r >= pr.min()) & (mid - r <= pr.max())
+        keys = (A_.ravel() * ai.row + B_.ravel())[ok]
+        out.update(keys.tolist())
+    return out
+
+
+def rebuild(ai, mesh, rects, free=(), progress=None, cells=None, free_cells=None, forbid_cells=()):
     """rects: [(xmin, zmin, xmax, zmax)] world areas to rebuild; free: areas freed by moved props (their old
     footprints). Nodes are made only in cells that had nodes or lie in a freed area: level designers cut the AI map
     by hand where the AI must not go, and that must stay cut. Changes ai in place and returns old id -> new id
-    (dropped nodes go to the nearest node made in their cell, or -1)."""
+    (dropped nodes go to the nearest node made in their cell, or -1). forbid_cells: cells where no node may be (an
+    erasing AI brush of the scene)."""
     cell = ai.cell
     count0 = ai.count
     ix, iz = ai.ix(), ai.iz()
-    region = _cells(ai, rects)
+    region = set(cells) if cells is not None else _cells(ai, rects)
     reg = np.array(sorted(region), np.int64)
     in_region = np.isin(ai.xz, reg)
-    allowed = set(ai.xz[in_region].tolist()) | (_cells(ai, free) & region)
+    freed = set(free_cells) if free_cells is not None else _cells(ai, free)
+    allowed = set(ai.xz[in_region].tolist()) | (freed & region)
+    allowed -= set(forbid_cells)
     old_pos = ai.positions()
     dropped = np.nonzero(in_region)[0]
     dropped_pos = old_pos[dropped]
@@ -172,6 +206,7 @@ def rebuild(ai, mesh, rects, free=(), progress=None):
     # links: of the new nodes (all directions) and of the boundary nodes (into the region)
     keep = ~in_region
     covers0 = [c.copy() for c in ai.covers]
+    y16_0, plane0, light0 = ai.y16.copy(), ai.plane.copy(), ai.light.copy()
     old_to_kept = ai.subset(keep)
     kept_pos = old_pos[keep]
     base = ai.count
@@ -226,7 +261,25 @@ def rebuild(ai, mesh, rects, free=(), progress=None):
             bpos = old_pos[boundary]
             near = ((new_pos[:, None, :] - bpos[None]) ** 2).sum(2).argmin(1) if len(bpos) else np.zeros(n_new, np.int64)
             covers = [c0[boundary][near] if len(bpos) else np.full(n_new, 0x8888, np.uint16) for c0 in covers0]
-        ai.append(new_xz, ai.pack_y(new_pos[:, 1]), A.pv_compress(new_n), np.zeros(n_new, np.uint8), covers, links_new)
+        y16 = ai.pack_y(new_pos[:, 1])
+        plane = A.pv_compress(new_n)
+        light = np.zeros(n_new, np.uint8)
+        if len(dropped_pos):
+            light = light0[dropped][near].astype(np.uint8)
+            # a node grown again where one stood, at the same height and slope: the ground did not change there, so
+            # it keeps what the compiler gave it (height, plane, light, covers) bit for bit
+            same_xz = dropped_xz[near] == new_xz
+            dy = np.abs(dropped_pos[near, 1] - new_pos[:, 1])
+            nd = A.pv_decompress(plane0[dropped][near])
+            same = same_xz & (dy < 0.03) & ((nd * new_n).sum(1) > 0.995)
+            y16 = np.where(same, y16_0[dropped][near], y16)
+            plane = np.where(same, plane0[dropped][near], plane).astype(np.uint16)
+            for ci in range(len(covers)):
+                covers[ci] = np.where(same, covers0[ci][dropped][near], covers[ci]).astype(np.uint16)
+            unchanged = int(same.sum())
+        else:
+            unchanged = 0
+        ai.append(new_xz, y16, plane, light, covers, links_new)
     # renumber to the engine's order
     new_of = ai.sort()
     old_to_new = np.full(count0, -1, np.int64)
@@ -238,6 +291,7 @@ def rebuild(ai, mesh, rects, free=(), progress=None):
         good = d2[np.arange(len(dropped)), j] < (3 * cell) ** 2
         old_to_new[dropped[good]] = new_of[base + j[good]]
     return old_to_new, {"dropped": len(dropped), "made": n_new, "cells": len(region),
+                        "unchanged": unchanged if n_new else 0,
                         "new_ids": new_of[base:base + n_new] if n_new else np.zeros(0, np.int64)}
 
 

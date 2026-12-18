@@ -58,9 +58,22 @@ class PlaceList(QWidget):
         lay.addWidget(hint)
         self.set_enabled(False, "")
 
+    def add_button(self, text, slot, tip=""):
+        """One more action under the list (enabled together with placing)."""
+        b = QPushButton(text)
+        b.setToolTip(tip)
+        b.clicked.connect(lambda _c=False: slot())
+        lay = self.layout()
+        lay.insertWidget(lay.indexOf(self.button) + 1, b)
+        self._extra = getattr(self, "_extra", []) + [b]
+        b.setEnabled(self.button.isEnabled())
+        return b
+
     def set_enabled(self, on, why=""):
         """Placing works only over a level of the right kind; the list stays readable."""
         self.button.setEnabled(on)
+        for b in getattr(self, "_extra", []):
+            b.setEnabled(on)
         self._on = on
         if why:
             self.status.setText(why)

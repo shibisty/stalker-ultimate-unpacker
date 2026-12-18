@@ -11,7 +11,7 @@ import numpy as np
 
 from PyQt6.QtCore import QMimeData, QSettings, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QDrag, QGuiApplication
-from PyQt6.QtWidgets import (QApplication, QFileDialog, QFileIconProvider, QFrame, QGridLayout, QHBoxLayout, QLabel,
+from PyQt6.QtWidgets import (QCheckBox, QApplication, QFileDialog, QFileIconProvider, QFrame, QGridLayout, QHBoxLayout, QLabel,
                              QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QProgressDialog, QPushButton, QScrollArea,
                              QStackedWidget, QTextBrowser, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
@@ -112,6 +112,21 @@ class Tree(QTreeWidget):
 
 class _Card(CardButton, QPushButton):
     pass
+
+class _Built:
+    """Files of a level built by our xrLC, in the shape the export dialog takes (nothing left to recompute)."""
+
+    def __init__(self, files):
+        self.out = files
+        self.done = {"collision": True, "ai": True, "graph": True, "light": True}
+        self.ai_rects = []
+
+    def moved_props(self, _key):
+        return []
+
+    def moved_objects(self, _key):
+        return []
+
 
 class MainWindow(PlacingMixin, QMainWindow):
     def __init__(self):
@@ -485,13 +500,17 @@ class MainWindow(PlacingMixin, QMainWindow):
             ll2.addWidget(w, 0, Qt.AlignmentFlag.AlignHCenter)
         ll2.addStretch(2)
         self.v_gl = GLView() if GLView else None
+        if self.v_gl is not None:            # one history of the scene's edits, Ctrl+Z / Ctrl+Y from anywhere
+            from PyQt6.QtWidgets import QApplication as _QA
+            _QA.instance().installEventFilter(self)
         if self.v_gl:
             self.v_gl.exportRequested.connect(self._export_level)
             self.v_gl.gameExportRequested.connect(self._export_sdk_to_game)
+            self.v_gl.buildRequested.connect(self._build_level)
+            self.v_gl.resetRequested.connect(self._reset_level)
             self.v_gl.recomputeRequested.connect(self._recompute)
             self.v_gl.sceneEdited.connect(self._recompute_state)
             self.v_gl.overlayRequested.connect(self._overlay_requested)
-            self.v_gl.decompileRequested.connect(lambda: self._decompile_level())
         self._level_ctx = None
         self._level_edit = None
         self._rc_job = None
@@ -1362,18 +1381,62 @@ class MainWindow(PlacingMixin, QMainWindow):
         if twin is None:
             QMessageBox.information(self, tr("ge.button"), tr("ge.no_twin"))
             return
+        if self.v_gl.edited:                 # the scene is saved first, no question: what goes to the game is on disk
+            self._save_sdk_scene()
+            if self.v_gl.edited:             # not saved (no folder chosen): nothing goes
+                return
         root = self._gamedata_root(twin.path)
         level_dir = twin.parent.path[len(root):] + "/"
-        read, _ls = self._vfs_io(root)
+        from ..core import export_base
+        # the export starts from the game's own files, not from what an earlier export wrote
+        base = export_base.LevelBase(self.vfs, root, export_base.disk_gamedata(self.vfs, root), level_dir)
+        read = base.read
         scene = self.v_gl.instances()
-        dlg = QProgressDialog(tr("ge.reading"), None, 0, 100, self)
+        # what has to be done is decided here, not asked: a level our builder made, new static geometry or changed
+        # lamps need the whole level built again; everything else is patched into the game's level
+        why = None
+        if base.ours(level_dir + "level"):
+            cur, orig = base.current(level_dir + "level"), base.read(level_dir + "level")
+            if cur and orig and abs(len(cur) - len(orig)) > 0.05 * len(orig):
+                why = tr("ge.why_built")
+        edited = self.v_gl.edited
+        if why is None and any(I.get("marker") in ("light", "glow") and I.get("kind") == "sdk" and (k in edited or I.get("deleted"))
+                               for k, I in enumerate(scene)):
+            why = tr("ge.why_lights")
+        if why is None and any((I.get("marker") == "portal" and I.get("kind") == "sdk" and (k in edited or I.get("deleted")))
+                               or I.get("sector_edit") for k, I in enumerate(scene)):
+            why = tr("ge.why_sectors")
+        if why is None and self._build_flag(ctx["node"]) is not None:
+            why = tr("ge.why_saved")
+        if why is None and any(I.get("placed") and not I.get("deleted") and I["placed"]["payload"].startswith("static:")
+                               and "/mu/" not in I["placed"]["payload"].replace("\\", "/") for I in scene):
+            why = tr("ge.why_new_static")
+        if why is not None:
+            self._build_level(why)
+            return
+        ai = True
+        dlg = QProgressDialog(tr("ge.reading"), tr("ge.cancel"), 0, 100, self)
         dlg.setWindowTitle(tr("ge.button"))
         dlg.setWindowModality(Qt.WindowModality.WindowModal)
         dlg.setMinimumDuration(0)
         dlg.setMinimumWidth(420)
-        state = {"p": (0, 1, tr("ge.reading"))}
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        state = {"p": (0, 1, tr("ge.reading")), "cancel": False}
+
+        def cancel():
+            if state.get("done"):          # closing the dialog at the end emits canceled too
+                return
+            state["cancel"] = True
+            timer.stop()
+            dlg.close()
+            self._after_game = None            # a waiting Game switch does not happen
+            self.statusBar().showMessage(tr("ge.cancelled"), 5000)
+        dlg.canceled.connect(cancel)
 
         def prog(i, n, what):
+            if state["cancel"]:
+                raise _Cancelled()
             state["p"] = (i, n, what)
 
         def tick():
@@ -1386,22 +1449,266 @@ class MainWindow(PlacingMixin, QMainWindow):
 
         def done(r):
             timer.stop()
+            if state["cancel"]:
+                return
+            state["done"] = True
             dlg.close()
             if isinstance(r, Exception):
                 QMessageBox.warning(self, tr("ge.button"), tr("exp.failed", e=r))
+                self._exported(ctx["node"], False)
                 return
             c = r["counts"]
-            note = tr("ge.what", s=c["static"], p=c["props"], o=c["spawn"])
-            if r["statics_matched"] < r["statics_seen"]:
-                note += "\n" + tr("ge.unmatched", n=r["statics_seen"] - r["statics_matched"])
-            note += "".join("\n" + x for x in r["notes"])
-            if not (r["edited"] or r["edit"].out or [I for I in self._placed_list()
-                                                     if I["placed"]["payload"].startswith("spawn")]):
-                QMessageBox.information(self, tr("ge.button"), note + "\n\n" + tr("ge.nothing"))
+            if r["statics_matched"] < r["statics_live"]:     # geometry the game's level does not have: a full build
+                self._build_level(tr("ge.why_unmatched", n=r["statics_live"] - r["statics_matched"]))
                 return
-            ExportDialog(self, self.vfs, {"node": twin}, r["instances"], r["edited"], r["edit"], placer=self,
-                         note=note).exec()
-        self._run_bg(lambda: game_export.prepare(read, level_dir, scene, prog), done)
+            note = tr("ge.what", s=c["static"], p=c["props"], o=c["spawn"])
+            note += "".join("\n" + x for x in r["notes"])
+            if not (r["edited"] or r["edit"].out or base.merged() or base.stale([level_dir], []) or r.get("spawn_removed") or
+                    r.get("new_ways") or (r.get("patrols") or {}).get("set") or (r.get("patrols") or {}).get("drop") or
+                    [I for I in self._placed_list() if I["placed"]["payload"].startswith("spawn")]):
+                QMessageBox.information(self, tr("ge.button"), note + "\n\n" + tr("ge.nothing"))
+                self._exported(ctx["node"], True)       # the game has it all already
+                return
+            ok = ExportDialog(self, self.vfs, {"node": twin}, r["instances"], r["edited"], r["edit"], placer=self,
+                              note=note, base=base, removed_spawn=r.get("spawn_removed", ()),
+                              ways=r.get("new_ways", ()), patrols=r.get("patrols")).exec()
+            self._exported(ctx["node"], bool(ok))
+        terrain = self._terrain_state()
+        self._run_bg(lambda: game_export.prepare(read, level_dir, scene, prog, rebuild_ai=ai, terrain=terrain), done)
+
+    def _reset_level(self):
+        """The compiled level of this SDK scene back as the game has it: the files our exports wrote for it (and what
+        they kept as .suu_base) are deleted from gamedata; all.spawn and game.graph too when an export wrote them -
+        they hold every level, so other levels' exports go with them."""
+        from ..core import export_base
+        ctx = getattr(self, "_sdk_ctx", None)
+        twin = self._twin(ctx["node"]) if ctx else None
+        if twin is None or not self.vfs:
+            return
+        root = self._gamedata_root(twin.path)
+        level_dir = twin.parent.path[len(root):] + "/"
+        disk = export_base.disk_gamedata(self.vfs, root)
+        if not disk or not os.path.isdir(disk):
+            return
+        man = export_base.Manifest(disk)
+        names = set(man.files) | {"spawns/all.spawn", "game.graph"}
+        files = []
+        for rel in sorted(names):
+            if not (rel.lower().startswith(level_dir.lower()) or rel in export_base.SHARED):
+                continue
+            p = man.full(rel)
+            if rel in man.files or os.path.isfile(p + export_base.BASE_EXT):
+                files += [x for x in (p, p + export_base.BASE_EXT) if os.path.isfile(x)]
+        lvl = os.path.join(disk, *level_dir.strip("/").split("/"))
+        if os.path.isdir(lvl):                       # lightmaps and the like written by a build
+            for fn in os.listdir(lvl):
+                p = os.path.join(lvl, fn)
+                if os.path.isfile(p) and p not in files and (fn.lower().startswith("lmap#") or
+                                                             fn.lower().endswith(export_base.BASE_EXT)):
+                    rel = level_dir + fn
+                    if rel in man.files or fn.lower().endswith(export_base.BASE_EXT):
+                        files.append(p)
+        if not files:
+            QMessageBox.information(self, tr("rb.action"), tr("rb.nothing"))
+            return
+        has_base = any(f.endswith(export_base.BASE_EXT) for f in files)
+        box = QMessageBox(QMessageBox.Icon.Question, tr("rb.action"), tr("rb.confirm", n=len(files), files="\n".join(
+            os.path.relpath(f, disk) for f in files[:14]) + ("\n…" if len(files) > 14 else "")), parent=self)
+        b_arc = box.addButton(tr("rb.archives"), QMessageBox.ButtonRole.AcceptRole)
+        b_base = box.addButton(tr("rb.before"), QMessageBox.ButtonRole.AcceptRole) if has_base else None
+        box.setEscapeButton(box.addButton(tr("ge.cancel"), QMessageBox.ButtonRole.RejectRole))
+        box.setDefaultButton(b_arc)
+        box.exec()
+        if box.clickedButton() not in (b_arc, b_base) or box.clickedButton() is None:
+            return
+        keep_base = box.clickedButton() is b_base
+        removed, failed = [], []
+        for p in sorted(files, key=lambda x: x.endswith(export_base.BASE_EXT)):
+            try:
+                if keep_base and p.endswith(export_base.BASE_EXT):
+                    os.replace(p, p[:-len(export_base.BASE_EXT)])     # what lay there before our first export
+                elif os.path.isfile(p):
+                    os.remove(p)
+                removed.append(os.path.relpath(p, disk).replace(os.sep, "/"))
+            except OSError as e:
+                failed.append(f"{p}: {e}")
+        man.after_write({}, [r for r in removed if not r.endswith(export_base.BASE_EXT)])
+        msg = tr("rb.done", n=len(removed)) + ("\n\n" + "\n".join(failed) if failed else "")
+        QMessageBox.information(self, tr("rb.action"), msg)
+        if self.vfs.root.disk:                       # the game mounted again: its files changed under it
+            self.open_path(self.vfs.root.disk)
+
+    def _game_flag(self, node):
+        """suu_game.flag next to the scene's parts: the scene was saved with changes that no export has taken to the
+        game yet (removed when an export or build succeeds). -> its path or None"""
+        n = self.vfs.find(node.path[:-len(".level")] + "/scene_object.part") if node is not None else None
+        if n is None or not n.disk:
+            return None
+        p = os.path.join(os.path.dirname(n.disk), "suu_game.flag")
+        return p if os.path.isfile(p) else None
+
+    def _exported(self, node, ok):
+        """An export or build of the scene ended: done -> its flags go and a waiting Game switch goes on."""
+        after, self._after_game = getattr(self, "_after_game", None), None
+        if not ok:
+            return
+        for f in (self._game_flag(node), self._build_flag(node)):
+            if f:
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+        if after is not None:
+            after()
+
+    def _build_flag(self, node):
+        """suu_build.flag next to the scene's parts: lamps, glows, portals or sectors were saved and the game's level
+        has not been built with them yet. -> its path or None"""
+        n = self.vfs.find(node.path[:-len(".level")] + "/scene_object.part") if node is not None else None
+        if n is None or not n.disk:
+            return None
+        p = os.path.join(os.path.dirname(n.disk), "suu_build.flag")
+        return p if os.path.isfile(p) else None
+
+    def _build_level(self, why=""):
+        """SDK scene -> a compiled level built anew by our xrLC (lightmaps, the AI grid around what changed), then the
+        export dialog (or a folder, when the game has no compiled level of that name yet). The scene's unsaved changes
+        are saved first: the builder reads its files. why: the line that says why "To the game" chose this."""
+        from ..core import xrlc
+        ctx = getattr(self, "_sdk_ctx", None)
+        if ctx is None:
+            return
+        node = ctx["node"]
+        raw = self._raw_root(node.path)
+        game = (raw[:-len("rawdata/")] if raw.lower().endswith("rawdata/") else "") + "gamedata/"
+        name = node.name[:-len(".level")]
+        level_rel = node.path[len(raw):]
+        level_dir = f"levels/{name}/"
+        read_raw, _l1 = self._vfs_io(raw)
+        read_game, _l2 = self._vfs_io(game)
+        if self.v_gl.edited:                 # the builder reads the scene's files: unsaved changes are saved first
+            self._save_sdk_scene()
+            if self.v_gl.edited:
+                return
+            read_raw, _l1 = self._vfs_io(raw)
+        twin0 = self._twin(node)
+        lightmaps, with_ai = True, twin0 is not None
+        scene = self.v_gl.instances()
+        terrain_state = self._terrain_state()
+        dlg = QProgressDialog(tr("xb.working"), tr("ge.cancel"), 0, 1000, self)
+        dlg.setWindowTitle(tr("xb.action"))
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setMinimumWidth(460)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        state = {"p": (0, 1, ""), "t": time.time(), "cancel": False}
+
+        def cancel():
+            if state.get("done"):          # closing the dialog at the end emits canceled too
+                return
+            state["cancel"] = True
+            timer.stop()
+            dlg.close()
+            self._after_game = None            # a waiting Game switch does not happen
+            self.statusBar().showMessage(tr("ge.cancelled"), 5000)
+        dlg.canceled.connect(cancel)
+
+        def prog(i, n, what):
+            if state["cancel"]:
+                raise _Cancelled()
+            state["p"] = (i, n, what)
+
+        def tick():
+            i, n, what = state["p"]
+            dlg.setLabelText(tr("xb.stage", what=tr("xb." + what), t=int(time.time() - state["t"])))
+            dlg.setValue(int(1000 * i / max(1, n)))
+        timer = QTimer(self)
+        timer.timeout.connect(tick)
+        timer.start(250)
+
+        def done(r):
+            timer.stop()
+            if state["cancel"]:
+                return
+            state["done"] = True
+            dlg.close()
+            if isinstance(r, Exception):
+                QMessageBox.warning(self, tr("xb.action"), tr("exp.failed", e=r))
+                self._after_game = None
+                return
+            files, rep = r
+            note = (why + "\n" if why else "") + tr("xb.report", t=rep["static_tris"], v=rep["visuals"],
+                                                     p=rep["props"], c=rep["collision_faces"], s=rep["sectors"])
+            if rep["missing"]:
+                note += "\n" + tr("prop.missing") + f": {len(rep['missing'])}"
+            if rep.get("ai") and rep["ai"].get("cells"):
+                note += "\n" + tr("ge.ai_done", c=rep["ai"]["cells"], m=rep["ai"]["made"], u=rep["ai"].get("unchanged", 0))
+            lm = rep.get("lightmaps") or {}
+            if lm.get("pages") or rep.get("implicit_visuals"):
+                note += "\n" + tr("xb.lm_report", pages=lm.get("pages", 0), charts=lm.get("charts", 0),
+                                   ppm=lm.get("ppm", 0), v=lm.get("vertex_lit_faces", 0), i=rep.get("implicit_visuals", 0))
+            twin = self._twin(node)
+            if twin is not None:
+                from .export_dialog import ExportDialog
+                from ..core import export_base
+                groot = self._gamedata_root(twin.path)
+                base = export_base.LevelBase(self.vfs, groot, export_base.disk_gamedata(self.vfs, groot), level_dir)
+                ok = ExportDialog(self, self.vfs, {"node": twin}, rep.get("spawn_instances", []),
+                                  rep.get("spawn_edited", set()), _Built(files), note=note, base=base, placer=self,
+                                  removed_spawn=rep.get("spawn_removed", ()), ways=rep.get("new_ways", ()),
+                                  patrols=rep.get("patrols")).exec()
+                self._exported(node, bool(ok))
+                return
+            self._after_game = None            # no level of the game to switch to
+            d = QFileDialog.getExistingDirectory(self, tr("exp.target"))
+            if not d:
+                return
+            for rel, data in files.items():
+                p = os.path.join(d, *rel.split("/"))
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "wb") as f:
+                    f.write(data)
+            QMessageBox.information(self, tr("xb.action"), note + "\n\n" + d)
+        read_base = None
+        if twin0 is not None:
+            try:
+                from ..core import export_base as _eb
+                _groot = self._gamedata_root(twin0.path)
+                read_base = _eb.Base(self.vfs, _groot, _eb.disk_gamedata(self.vfs, _groot)).read
+            except Exception:  # noqa: BLE001 - no base: the build reads the level as it is now
+                read_base = None
+
+        def job():
+            files, rep = xrlc.build(read_raw, read_game, level_rel, level_dir, prog, lightmaps, read_base=read_base)
+            rep["spawn_removed"] = []
+            if with_ai:                      # what moved, compared with the game's own level; the grid on the new cform
+                from ..core import cform as cf_mod, export_base, raycast
+                from . import game_export
+                groot = self._gamedata_root(twin0.path)
+                base = export_base.LevelBase(self.vfs, groot, export_base.disk_gamedata(self.vfs, groot), level_dir)
+                r = game_export.prepare(base.read, level_dir, scene, lambda i, n, w: prog(6, 7, "ai"), rebuild_ai=False,
+                                        terrain=terrain_state)
+                edit = r["edit"]
+                edit._load_cform()
+                edit._load_ai()
+                cf = cf_mod.parse(files[level_dir + "level.cform"])
+                edit.mesh_before_ai = edit.mesh
+                edit.cf = cf
+                edit.mesh = raycast.Mesh(cf[1], cf[2][:, :3])
+                prog(6, 7, "ai")
+                edit.ai_grid()
+                for k, v in edit.out.items():
+                    if k.endswith(("level.ai", "level.gct", "level.spawn", "level.details")) or k in ("game.graph", "spawns/all.spawn"):
+                        files[k] = v
+                rep["ai"] = edit.report.get("ai")
+                rep["spawn_removed"] = r.get("spawn_removed", [])
+                rep["new_ways"] = r.get("new_ways", [])
+                rep["patrols"] = r.get("patrols")
+                rep["spawn_instances"] = r["instances"]      # spawn objects moved in the scene go along
+                rep["spawn_edited"] = {k for k in r["edited"] if r["instances"][k].get("kind") == "spawn"}
+            return files, rep
+        self._run_bg(job, done)
 
     # ---- recomputation of an edited level (collision, AI grid, graph, light) in a worker thread
     def _edit_state(self):
@@ -1657,12 +1964,143 @@ class MainWindow(PlacingMixin, QMainWindow):
             return None
         r = sdk_scene.load(read_raw, node.path[len(root):], lambda i, n: stage(1, 3, tr("load.models", i=i, n=n)),
                            spawn_model)
+        if any(I.get("zone") for I in r["instances"]):   # zones: power and artefact count from the game's packets
+            try:
+                from ..core import spawn as spawn_mod, spawn_schema, zones as zones_mod
+                n_all = vfs.find(game + "spawns/all.spawn")
+                if n_all is not None and not n_all.is_dir:
+                    data_all = n_all.read()
+                    by = {o["name"]: o for o in spawn_mod.all_spawn(data_all)}
+                    for I in r["instances"]:
+                        o = by.get(I.get("name")) if I.get("zone") else None
+                        if o is None:
+                            continue
+                        try:
+                            _c, _v, _sh, ex = spawn_schema.classify(data_all, o["start"], o["end"], o["section"])
+                        except spawn_schema.Fail:
+                            continue
+                        I["zone_props"] = zones_mod.info(ex)
+                        I["zone_props"]["cls"] = _c
+                        # the scene's own values (spawn.part) are what the inspector shows
+                        zp, spd = I["zone_props"], I.get("spawndata") or {}
+                        for key, ix, cast in (("power", "power_i", float), ("count", "count_i", int)):
+                            try:
+                                if ix in zp and f"{zp[ix] + 1:06d}" in spd:
+                                    zp[key] = cast(float(spd[f"{zp[ix] + 1:06d}"]))
+                            except ValueError:
+                                pass
+            except Exception:  # noqa: BLE001 - the zone is still drawn and moved
+                pass
+        if any(I.get("zone") == "anomal_zone" for I in r["instances"]):   # CS / CoP anomaly zones: layers, members
+            try:
+                from ..core import anomal_zone
+
+                def read_config(rel):
+                    n = vfs.find(game + "configs/" + rel) or vfs.find(game + "config/" + rel)
+                    return n.read().decode("cp1251", "replace") if n is not None and not n.is_dir else None
+                for I in r["instances"]:
+                    if I.get("zone") == "anomal_zone":
+                        I["az"] = anomal_zone.load(I.get("custom", ""), read_config)
+            except Exception:  # noqa: BLE001
+                pass
+        if any(I.get("zone") for I in r["instances"]):   # zones play their idle effect (the game's config)
+            try:
+                from ..core import game_config
+
+                def read_game(rel):
+                    n = vfs.find(game + rel)
+                    return n.read() if n is not None and not n.is_dir else None
+                cfg = getattr(self, "_zone_cfg", {}).get(game)
+                if cfg is None:
+                    cfg = game_config.load(read_game)
+                    self.__dict__.setdefault("_zone_cfg", {})[game] = cfg
+                for I in r["instances"]:
+                    if I.get("zone") and I.get("group"):
+                        ps = (cfg.get(I["group"], "idle_particles") or "").strip().strip('"')
+                        if ps:
+                            I["ps_ref"] = ps
+            except Exception:  # noqa: BLE001 - only the look
+                pass
         stage(2, 3, tr("load.vertices"))
-        r["prep"] = GLView.prepare_scene(r["meshes"], r["instances"])
         game_root = root[:-len("rawdata/")] if root.lower().endswith("rawdata/") else ""
         res = self._resolver(node, [game_root + "gamedata/textures/"])
+        try:                     # terrain layers and detail textures, as on the compiled level (not one blurry texture)
+            twin = self._twin(node)
+            self._level_materials(twin if twin is not None else node, r["meshes"], res)
+        except Exception:  # noqa: BLE001 - only the look
+            pass
+        r["prep"] = GLView.prepare_scene(r["meshes"], r["instances"])
         res.prefetch(sorted({t for c in r["prep"]["cpu"] for t in c["tex"] if t}))
         return {"kind": "sdklevel", "r": r, "res": res, "node": node}
+
+    def eventFilter(self, obj, ev):
+        """Application-wide: the scene's history is armed at the first press over a loaded scene, and Ctrl+Z /
+        Ctrl+Y (Ctrl+Shift+Z) go to it from any window or panel - except a text field, which keeps its own undo."""
+        from PyQt6.QtCore import QEvent
+        t = ev.type()
+        if t in (QEvent.Type.MouseButtonPress, QEvent.Type.KeyPress, QEvent.Type.ShortcutOverride):
+            g = getattr(self, "v_gl", None)
+            if g is not None:
+                g.history.arm()
+                if t in (QEvent.Type.KeyPress, QEvent.Type.ShortcutOverride) and self._history_key(ev):
+                    from PyQt6.QtWidgets import QAbstractSpinBox, QApplication, QLineEdit, QPlainTextEdit, QTextEdit
+                    fw = QApplication.focusWidget()
+                    if not isinstance(fw, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox)) and g.instances():
+                        if t == QEvent.Type.ShortcutOverride:
+                            ev.accept()               # ours, not a menu's
+                            return True
+                        if self._history_key(ev) == "redo":
+                            g.redo_last()
+                        else:
+                            g.undo_last()
+                        return True
+        return super().eventFilter(obj, ev)
+
+    @staticmethod
+    def _history_key(ev):
+        from PyQt6.QtCore import Qt as _Qt
+        m = ev.modifiers()
+        if not m & _Qt.KeyboardModifier.ControlModifier:
+            return None
+        k = ev.key()
+        if k == _Qt.Key.Key_Z:
+            return "redo" if m & _Qt.KeyboardModifier.ShiftModifier else "undo"
+        if k == _Qt.Key.Key_Y:
+            return "redo"
+        # Cyrillic layouts: the same keys (Я / Н) by their native scan codes
+        sc = ev.nativeScanCode() if hasattr(ev, "nativeScanCode") else 0
+        if sc == 44:
+            return "redo" if m & _Qt.KeyboardModifier.ShiftModifier else "undo"
+        if sc == 21:
+            return "redo"
+        return None
+
+    def _lamps_to_spawn(self, inst):
+        """A lamp of the level (chunk 6) is drawn in the game by its hanging lamp spawn object (lights_hanging_lamp,
+        within 1.5 m): a colour, brightness or range changed on the light goes to that object's packet too, else
+        the game shows the old light."""
+        from ..core import spawner as sp_
+        lamps = [(k, I) for k, I in enumerate(inst) if I.get("marker") == "light" and I.get("light_edit")
+                 and k in self.v_gl.edited and not I.get("deleted")]
+        if not lamps:
+            return
+        hang = [(k, I) for k, I in enumerate(inst) if I.get("marker") == "spawn" and not I.get("deleted")
+                and "lamp" in str(I.get("group") or I.get("section_name") or I.get("name") or "").lower()]
+        for _k, L in lamps:
+            le = {key: L["light_edit"][key] for key in ("color", "brightness", "range") if key in L["light_edit"]}
+            if not le:
+                continue
+            p = np.asarray(L.get("matrix0", L["matrix"]), np.float64)[3, :3]
+            for j, H in hang:
+                q = np.asarray(H.get("matrix0", H["matrix"]), np.float64)[3, :3]
+                if np.linalg.norm(q - p) > 1.5:
+                    continue
+                self._spawn_info(H)
+                pr = H.get("spawn_props") or {}
+                if "lamp" not in pr:
+                    continue
+                H.setdefault("spawn_edit", {})["lamp"] = sp_.lamp_from_light(pr["lamp"], L.get("light") or {}, le)
+                self.v_gl.edited.add(j)
 
     def _save_sdk_scene(self):
         """Moved objects of an SDK scene -> their part files (scene_object, light, glow, way, spawn), and the objects
@@ -1671,15 +2109,86 @@ class MainWindow(PlacingMixin, QMainWindow):
         from ..core import sdk_scene
         node = self._sdk_ctx["node"]
         inst = self.v_gl.instances()
+        self._lamps_to_spawn(inst)
         edited = {k for k in self.v_gl.edited if not inst[k].get("placed") or inst[k]["placed"].get("saved")}
-        names = sorted({inst[k].get("part", "scene_object.part") for k in edited if inst[k].get("kind") == "sdk"})
+        gone = [k for k in edited if inst[k].get("deleted") and not inst[k].get("placed") and not inst[k].get("gone")]
+        edited -= set(gone)
+        names = sorted({inst[k].get("part", "scene_object.part") for k in list(edited) + gone if inst[k].get("kind") == "sdk"})
+        ways_dirty = any(I.get("way_info") is not None and (I["way_info"].get("dirty") or I["way_info"].get("section") is None)
+                         for I in inst)
+        if ways_dirty and "way.part" not in names:
+            names.append("way.part")
+        new_marks = [k for k, I in enumerate(inst) if I.get("kind") == "sdk" and I.get("section") is None and not I.get("deleted")
+                     and (I.get("marker") in ("light", "glow") or (I.get("marker") == "spawn" and I.get("spawndata")))]
+        for k in new_marks:
+            if inst[k]["part"] not in names:
+                names.append(inst[k]["part"])
         base = node.path[:-len(".level")] + "/"
 
         def original(part_name):
             n = self.vfs.find(base + part_name)
             return n.read().decode("cp1251", "replace") if n is not None and not n.is_dir else ""
-        texts = {p: sdk_scene.save_part(original(p), inst, edited, p).decode("cp1251", "replace") for p in names}
-        new, done = self.placed_sdk_texts({p: texts.get(p, original(p)) for p in ("spawn.part", "scene_object.part")})
+        remaps = {}
+        texts = {}
+        ways_placed = []
+        new_sects = {}
+        portals_placed = []
+        if any(I.get("marker") == "portal" and (k in edited or I.get("deleted") or I.get("section") is None)
+               for k, I in enumerate(inst)) or "portal.part" in names:
+            texts["portal.part"], portals_placed = sdk_scene.save_portals(original("portal.part"), inst)
+        new_secs = list(getattr(self.v_gl, "new_sectors", []))
+        if any(I.get("sector_edit") for I in inst) or new_secs:
+            texts["sector.part"] = sdk_scene.save_sectors(original("sector.part"), inst, new_secs)
+        build_needed = any((I.get("marker") in ("light", "glow", "portal") and (k in edited or I.get("deleted")))
+                           or I.get("sector_edit") for k, I in enumerate(inst))
+        for p in names:
+            if p in ("portal.part", "sector.part"):
+                continue
+            if p == "way.part":                  # ways: the changed ones written again from their points
+                texts[p], ways_placed = sdk_scene.save_ways(original(p), inst, edited | set(gone))
+                continue
+            in_p = [k for k in gone if inst[k].get("part", "scene_object.part") == p and inst[k].get("section")]
+            dels = {inst[k]["section"] for k in in_p}
+            remaps[p] = {}
+            texts[p] = sdk_scene.save_part(original(p), inst, {k for k in edited if inst[k].get("section")}, p,
+                                           deleted=dels, remap=remaps[p]).decode("cp1251", "replace")
+            mine = [k for k in new_marks if inst[k]["part"] == p]
+            if mine:                             # lamps and glows made here: appended
+                from ..core import decompile_parts as dp, sdk as sdk_, spawner as sp_
+                have = sdk_.parse_ltx(texts[p]) if texts[p] else {}
+                n0 = len([s_ for s_ in have if s_.startswith("object_") and s_.count("_") == 1])
+                new_t = []
+                for j, k in enumerate(mine):
+                    I = inst[k]
+                    L_ = sdk_.Ltx()
+                    sect = f"object_{n0 + j}"
+                    pos = np.asarray(I["matrix"], np.float64)[3, :3]
+                    if I["marker"] == "spawn":     # a graph point made here: its section and spawn data
+                        from ..core.xform import decompose as _dec
+                        _p, hpb_, _s = _dec(I["matrix"])
+                        for key, val in (("clsid", 6), ("co_flags", 0), ("name", I["name"]), ("position", sdk_.fvec(pos)),
+                                         ("rotation", sdk_.fvec((hpb_[1], hpb_[0], hpb_[2]))), ("scale", "1.000000,1.000000,1.000000"),
+                                         ("version", 24), ("type", 0)):
+                            L_.w(sect, key, val)
+                        spd = dict(I["spawndata"])
+                        spd["000006"] = sdk_.fvec(pos)
+                        for key, val in spd.items():
+                            L_.w(sect + "_spawndata", key, val)
+                    elif I["marker"] == "light":
+                        lt = dict(I.get("light") or {})
+                        lt.update(I.get("light_edit") or {})
+                        col = [float(x) for x in str(lt.get("color", "1,1,1,1")).split(",")][:3]
+                        st = lt.get("static", True)
+                        dp.light_object(L_, sect, I["name"], pos, color=col, brightness=float(lt.get("brightness", 1)),
+                                        rng=float(lt.get("range", 8)), flags=3 if st else 2)
+                    else:
+                        dp.glow_object(L_, sect, I["name"], pos, float(I.get("glow_radius", 1.0)),
+                                       I.get("glow_shader", "effects\\glow"), I.get("glow_texture", ""))
+                    new_t.append(L_.text())
+                    new_sects[k] = sect
+                texts[p] = sp_.append_spawn_part(texts[p], new_t)
+        new, done = self.placed_sdk_texts({p: texts.get(p, original(p)) for p in ("spawn.part", "scene_object.part",
+                                                                                  "way.part")})
         texts.update(new)
         where = self.vfs.find(base + "scene_object.part")
         target_dir = None
@@ -1705,7 +2214,48 @@ class MainWindow(PlacingMixin, QMainWindow):
             except OSError as e:
                 QMessageBox.warning(self, tr("sdk.save"), tr("exp.failed", e=e))
                 return
+        try:
+            sculpted = self._save_sculpt(inst)
+            if sculpted:
+                saved += sculpted
+                build_needed = True
+        except OSError as e:
+            QMessageBox.warning(self, tr("sdk.save"), tr("exp.failed", e=e))
+        try:
+            p_ai = self._save_ai_brushes()
+            if p_ai:
+                saved.append(p_ai)
+        except OSError as e:
+            QMessageBox.warning(self, tr("sdk.save"), tr("exp.failed", e=e))
         self.placed_saved(done)
+        for k in gone:                       # their sections are gone from the parts; they stay deleted in the scene
+            inst[k]["gone"] = True
+        sdk_scene.after_ways_saved(inst, ways_placed)
+        for I, sect, nm in portals_placed:
+            I["section"], I["name"] = sect, nm
+        for I in inst:                       # objects moved to another sector: their items say so now
+            if I.get("sector_edit"):
+                I["sectors"] = [I.pop("sector_edit")]
+                I["sector_items"] = [(m, I["sectors"][0]) for m, _s in I.get("sector_items") or []]
+        self.v_gl.new_sectors = []
+        if saved:                            # changes the game has not got yet (the Game switch offers to build)
+            try:
+                with open(os.path.join(os.path.dirname(saved[0]), "suu_game.flag"), "w") as f:
+                    f.write("1")
+            except OSError:
+                pass
+        if build_needed:                     # lamps, glows, portals, sectors: the next "To the game" builds the level
+            try:
+                with open(os.path.join(os.path.dirname(saved[0]) if saved else "", "suu_build.flag"), "w") as f:
+                    f.write("1")
+            except OSError:
+                pass
+        for k, sect in new_sects.items():
+            inst[k]["section"] = sect
+        for I in inst:                       # the others were numbered again after a deletion
+            rm = remaps.get(I.get("part", "scene_object.part")) if I.get("kind") == "sdk" else None
+            if rm and I.get("section") in rm and not I.get("gone"):
+                I["section"] = rm[I["section"]]
         if any(p == "spawn.part" for p in texts) and where is not None and where.disk:
             self._rescan_disk(os.path.dirname(where.disk))
         for I in inst:
@@ -1735,22 +2285,51 @@ class MainWindow(PlacingMixin, QMainWindow):
 
     def _source_switch(self, node, current):
         twin = self._twin(node)
-        self.v_gl.set_source_choice(current, twin is not None, lambda: self._switch_source(twin))
+        self.v_gl.set_source_choice(current, twin is not None,
+                                    lambda: self._switch_source(twin, node if current == "compiled" else None))
 
-    def _switch_source(self, twin):
-        """Compiled <-> SDK scene: the same world, so the cameras stay where they are."""
+    def _switch_source(self, twin, level_node=None):
+        """Game <-> Editor: the same world, so the cameras stay where they are. Going to the editor of a level that
+        has no SDK scene yet makes it first (decompiled into rawdata), then opens it."""
         if twin is None:
+            if level_node is not None:
+                self._decompile_level(level_node, open_after=True)
             return
+        ctx = getattr(self, "_sdk_ctx", None)
+        if ctx is not None and self.v_gl._source_current == "sdk":
+            # Editor -> Game: the scene saved without asking; changes the game has not got yet -> build them now?
+            if self.v_gl.edited or [I for I in self._placed_list() if not I["placed"].get("saved")]:
+                self._save_sdk_scene()
+                if self.v_gl.edited:
+                    return
+            if self._game_flag(ctx["node"]) or self._build_flag(ctx["node"]):
+                box = QMessageBox(QMessageBox.Icon.Question, tr("sw.title"), tr("sw.pending"), parent=self)
+                b_go = box.addButton(tr("sw.compile"), QMessageBox.ButtonRole.AcceptRole)
+                b_no = box.addButton(tr("sw.skip"), QMessageBox.ButtonRole.DestructiveRole)
+                box.addButton(QMessageBox.StandardButton.Cancel)
+                box.setDefaultButton(b_go)
+                box.exec()
+                if box.clickedButton() is b_go:
+                    self._after_game = lambda: self._switch_source(twin)
+                    self._export_sdk_to_game()
+                    return
+                if box.clickedButton() is not b_no:
+                    return
+        self._after_game = None
         self._carry_state = self.v_gl.view_state()
         if not self._reveal(twin.path):          # in the tree: choosing it shows it; else straight away
             self._preview(twin)
 
-    def _decompile_level(self, node=None):
-        """Compiled level -> SDK scene in rawdata next to gamedata (or a folder the user picks)."""
+    def _decompile_level(self, node=None, open_after=False):
+        """Compiled level -> SDK scene in rawdata next to gamedata (or a folder the user picks). open_after: then
+        show it (the Editor switch); a scene that is already there is overwritten only after asking."""
         from ..core import decompile
         node = node or (self._level_ctx or {}).get("node")
         if node is None:
             return
+        if not open_after and self._twin(node) is not None:
+            if QMessageBox.question(self, tr("dc.title"), tr("dc.overwrite")) != QMessageBox.StandardButton.Yes:
+                return
         i = node.path.lower().rfind("levels/")
         groot = node.path[:i]
         level_dir = node.path[i:].rsplit("/", 1)[0] + "/"
@@ -1786,6 +2365,8 @@ class MainWindow(PlacingMixin, QMainWindow):
             state["p"] = (i, n, what)
 
         def cancel():
+            if state.get("done"):          # closing the dialog at the end emits canceled too
+                return
             state["cancel"] = True
             dlg.setLabelText(tr("dc.cancelling"))
         dlg.canceled.connect(cancel)
@@ -1812,11 +2393,22 @@ class MainWindow(PlacingMixin, QMainWindow):
                 QMessageBox.warning(self, tr("dc.title"), tr("dc.failed", e=r))
                 return
             self._rescan_disk(out)
+            unk = r.get("spawn_unknown") or {}
+            if open_after:                    # the Editor switch: straight into the scene, the report in the status bar
+                twin = self._twin(node)
+                self.statusBar().showMessage(tr("dc.made", path=out), 15000)
+                if unk:
+                    QMessageBox.information(self, tr("dc.title"), tr("dc.spawn_unknown", n=sum(unk.values()),
+                                            list=", ".join(f"{k} ×{v}" for k, v in sorted(unk.items(), key=lambda x: -x[1])[:8])))
+                if twin is not None:
+                    self._switch_source(twin)
+                else:
+                    QMessageBox.warning(self, tr("dc.title"), tr("dc.not_found", path=out))
+                return
             msg = tr("dc.done", path=out, s=r["sectors"], m=r["mu_models"], p=r["mu_placed"], c=r["collision_only"])
             msg += "\n" + tr("dc.parts", l=r.get("lights", 0), g=r.get("glows", 0), pt=r.get("portals", 0),
                               w=r.get("ways", 0), sp=r.get("spawn", 0), gp=r.get("spawn_graph_points", 0),
                               n=r.get("ai_nodes", 0), d=r.get("detail_models", 0))
-            unk = r.get("spawn_unknown") or {}
             if unk:
                 msg += "\n" + tr("dc.spawn_unknown", n=sum(unk.values()),
                                   list=", ".join(f"{k} ×{v}" for k, v in sorted(unk.items(), key=lambda x: -x[1])[:8]))
