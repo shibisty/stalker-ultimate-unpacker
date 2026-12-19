@@ -105,6 +105,8 @@ def build(meshes, instances=None):
               (layers[1:4] if len(layers) == 4 else ["", "", ""])
         if layers:
             tex[2] = layers[0]
+        lm1 = tex[1] or ""
+        tex.append(lm1[:-1] + "2" if lm1.lower().startswith("lmap") and lm1.endswith("_1") else "")   # [7]: _2, the sky
         tint = None
         if (m.get("shader") or "").startswith("$zone:"):          # anomalies, radiation...: colour and see-through
             from ..core import zones as _z

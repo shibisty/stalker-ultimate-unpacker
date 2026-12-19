@@ -26,7 +26,7 @@ IMAGE_EXT = {".dds", ".tga", ".bmp", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".
 AUDIO_EXT = {".ogg", ".wav", ".mp3", ".flac", ".wma", ".m4a", ".opus"}
 # videos: intro and dream films (.ogm in the games, .mp4 next to them in the Enhanced Edition), played by AudioView
 VIDEO_EXT = {".mp4", ".ogm", ".ogv", ".webm", ".avi", ".mkv", ".mov", ".wmv", ".bik", ".m4v"}
-MODEL_EXT = {".ogf", ".dm", ".model", ".skinned_model", ".terr"}
+MODEL_EXT = {".ogf", ".dm", ".model", ".skinned_model", ".terr", ".mesh"}
 
 
 def human(n):

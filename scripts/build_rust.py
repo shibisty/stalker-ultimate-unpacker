@@ -1,6 +1,7 @@
 """Builds the Rust module (native_rs/) with cargo and puts it next to the C helpers as suu/core/native/suu_native.pyd
 (Windows) or .so (Linux, macOS). Without cargo nothing happens: the program then uses its Python versions.
-Usage: python scripts/build_rust.py [--quiet] [--debug]
+Usage: python scripts/build_rust.py [--quiet] [--debug] [--if-stale]
+--if-stale: only when the module is missing or older than a file of native_rs/ (run.bat calls it at every start).
 First time with Rust: install it from https://rustup.rs (on Windows rustup asks for the MSVC build tools; the
 "Desktop development with C++" workload of the Visual Studio Build Tools is enough)."""
 import os
@@ -13,6 +14,22 @@ CRATE = os.path.join(ROOT, "native_rs")
 OUT = os.path.join(ROOT, "suu", "core", "native")
 QUIET = "--quiet" in sys.argv
 DEBUG = "--debug" in sys.argv
+IF_STALE = "--if-stale" in sys.argv
+
+
+def stale():
+    """the built module is missing or older than the crate's sources"""
+    dst = os.path.join(OUT, "suu_native.pyd" if sys.platform == "win32" else "suu_native.so")
+    if not os.path.isfile(dst):
+        return True
+    built = os.path.getmtime(dst)
+    for d, _dirs, files in os.walk(CRATE):
+        if os.path.basename(d) == "target" or os.sep + "target" + os.sep in d + os.sep:
+            continue
+        for f in files:
+            if f.endswith((".rs", ".toml")) and os.path.getmtime(os.path.join(d, f)) > built:
+                return True
+    return False
 
 
 def say(*a):
@@ -30,6 +47,8 @@ def cargo():
 
 
 def main():
+    if IF_STALE and not stale():
+        return 0
     c = cargo()
     if c is None:
         say("cargo not found - install Rust from https://rustup.rs; the Python versions are used meanwhile")

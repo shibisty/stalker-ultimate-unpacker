@@ -15,6 +15,7 @@ over). Every sector's visuals hang flat under its root.
 
 Taken from the compiled level the scene came from (when there is one): the header, the portals, the dynamic lights
 (with the sun) and the glows - the shader list starts with the old one so the glows keep their shader ids."""
+import os
 import struct
 
 import numpy as np
@@ -29,7 +30,6 @@ O_HEADER, O_CHILDREN_L, O_LODDEF2, O_TREEDEF2, O_GCONTAINER, O_FASTPATH = 1, 10,
 VB_LIMIT, IB_LIMIT = 4 << 20, 2 << 20           # bytes of one vertex buffer, indices of one index buffer
 MAX_TRIS = 21000                                # per visual (u16 indices: at most 63 000 vertices)
 CELL = 64.0                                     # metres: visuals are cut into cells for culling
-SKY = 32                                        # hemisphere directions traced per point ([build_params] sky_dirs)
 
 DECL_VERT = [(0, 0, 2, 0, 0, 0), (0, 12, 4, 0, 3, 0), (0, 16, 4, 0, 6, 0), (0, 20, 4, 0, 7, 0), (0, 24, 4, 0, 10, 0),
              (0, 28, 6, 0, 5, 0)]               # r1_decl_vert: P, N, T, B, colour, tc (SHORT2)
@@ -90,91 +90,45 @@ def _basis(P, N, UV, F):
     return T, B
 
 
-def _sky_dirs(n=SKY):
-    i = np.arange(n) + 0.5
-    y = i / n
-    r = np.sqrt(1 - y * y)
-    a = np.pi * (1 + 5 ** 0.5) * i
-    return np.stack([r * np.cos(a), y, r * np.sin(a)], 1)
+LAMP_SCALE = 1.0                          # the lamp's colour x brightness, as the SDK hands it to xrLC
+# [build_params] of the .level, the SDK's names in brackets: the release quality the SDK's builder uses (3 / 3 / 9;
+# SoC escape was built with sky dome 3: its open floors reach 216/255). The BVH and LightPoint in Rust (shadow_scene)
+# make it minutes; a .level's [build_params] or SUU_BUILD_PARAMS="lm_jitter=4,hemi_quality=2" go lower for drafts
+HEMI_QUALITY = 3                          # hemi_quality: sky dome 1 (26 directions), 2 (91), 3 (196)
+SUN_QUALITY = 3                           # sun_quality: 1, 3x3, 4x4, 7x7 sun directions (0..3)
+LM_JITTER = 9                             # lm_jitter: samples per lightmap texel (1 / 4 / 9)
+DEBUG_RCAST = None                        # a dict: build() fills it with the shadow faces and their surfaces
+CARRY_FILE = "carry_light.npz"     # rawdata/levels/<name>/: light carried from a level of another engine
+DRAFT = {"hemi_quality": 2, "sun_quality": 2, "lm_jitter": 4}   # without the Rust module: hours otherwise
 
 
-LAMP_SCALE = 1.1
-# vertex light against the original's (SoC escape: least squares over its vertex colours at the same places).
-# (constant, x front[, x back]): front / back = light_points with the normal / turned round
-VX_HEMI = (0.024, 0.876)                  # static vertex-lit faces
-VX_SUN = (0.01, 0.957)
-MU_HEMI = (0.19, 0.9)                     # props (MU models): the constant only as far as the place is open
-MU_SUN = (0.11, 0.415)                    # (a prop in a bunker gets none: it would glow next to the walls)
-TREE_HEMI = (0.31, 0.72, 0.24)            # trees and bushes (flora): light comes through the leaves
-TREE_SUN = (0.20, 0.32, 0.22)
-SUN_SPREAD = 0.012                                # radians: the sun as a disc, its shadows soft at the edges
-SUN_RAYS = 4
-SUN_LEVEL = 0.5                                   # a fully sunlit point (xrLC writes 127 for it, no cosine)
+def _rays_kind(mesh):
+    """how the shadow rays ran: "CUDA <card>", "CPU (Rust)" or "python"; why not the GPU, in brackets"""
+    if getattr(mesh, "fast", None) is None:
+        return "python"
+    g = getattr(mesh, "_gpu", None)
+    if g is not None:
+        return f"CUDA {g.name}"
+    from . import cuda_light
+    return f"CPU (Rust; GPU: {cuda_light.reason or 'not used'})"
 
 
-def _sun_dirs(L, n=SUN_RAYS, spread=SUN_SPREAD):
-    """n directions within spread of L (the first one L itself)."""
-    a = np.cross(L, [0.0, 1.0, 0.0] if abs(L[1]) < 0.9 else [1.0, 0.0, 0.0])
-    a /= np.linalg.norm(a)
-    b = np.cross(L, a)
-    out = [L]
-    for k in range(1, n):
-        t = 2 * np.pi * k / max(1, n - 1)
-        d = L + spread * (np.cos(t) * a + np.sin(t) * b)
-        out.append(d / np.linalg.norm(d))
-    return np.array(out)
-
-
-def light_points(mesh, P, N, sun_dir, progress=None, reach=1000.0, chunk=200_000, sky_dirs=None, lift=0.02):
-    """Hemisphere and sun as xrLC bakes them, seen from each point -> (sky, sun) in 0..1.
-
-    sky: the share of the sky's directions (SKY, spread evenly over the upper hemisphere) that are in front of the
-    surface and not blocked - no cosine: an open floor is 1, an open wall 1/2 (fitted against SoC escape's original
-    lightmaps: correlation 0.94 against 0.86 for a cosine-weighted share).
-    sun: SUN_LEVEL x the share of SUN_RAYS rays over the sun's disc that are not blocked, for a surface facing it -
-    also with no cosine (the original's sunlit texels are 127 whatever their angle; the game applies the angle)."""
-    from .raycast import ANY
-    D = _sky_dirs(sky_dirs or SKY)
-    sky = np.zeros(len(P))
-    sun = np.zeros(len(P))
-    L = -np.asarray(sun_dir if sun_dir is not None else (0.4, -0.8, 0.4), np.float64)
-    L /= np.linalg.norm(L)
-    SD = _sun_dirs(L)
-    for s in range(0, len(P), chunk):
-        if progress:
-            progress(s / max(1, len(P)))
-        p = P[s:s + chunk].astype(np.float64)
-        n = N[s:s + chunk].astype(np.float64)
-        n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-9)
-        o = p + n * lift
-        cos = n @ D.T                                     # (k, SKY)
-        idx = np.nonzero(cos > 0)
-        t, _ = mesh.cast(o[idx[0]], D[idx[1]] * reach, 1.0, ANY)
-        free = np.zeros(cos.shape)
-        free[idx] = (t < 0)
-        sky[s:s + chunk] = free.sum(1) / len(D)
-        lit = np.nonzero((n @ L) > 0)[0]
-        if len(lit):
-            v = np.zeros(len(p))
-            for d in SD:
-                t, _ = mesh.cast(o[lit], np.repeat(d[None] * reach, len(lit), 0), 1.0, ANY)
-                v[lit] += (t < 0)
-            sun[s:s + chunk] = SUN_LEVEL * v / len(SD)
-    return sky, sun
-
-
+def native_rays():
+    """True when the Rust module has the BVH (suu_native.Shadow): release quality takes minutes"""
+    from .fast import native
+    return native is not None and hasattr(native, "Shadow")
 def scene_lamps(part_text, scale=LAMP_SCALE):
     """light.part -> the lamps that light the static geometry: point and spot lights with "static" in their
     light_flags (bit 1) or, for the decompiled ones, the run-time lamps (bit 2), as xrLC takes them (Build_Load):
-    colour split into energy and hue, range x 1.1, falloff so the light ends at the range. scale: the run-time
-    record's colour against the light the original baked (SoC escape, against its lightmaps and vertex colours in
-    the bunker, the static-only lamps apart: 1.1; the .level's [build_params] lamp_scale sets it). A lamp the level held twice (an older decompile made two
-    objects of it) is baked once. -> [dict]"""
+    colour x brightness, range x 1.1 (Build_Load), attenuation; scale: [build_params] lamp_scale (1: as the SDK).
+    A lamp the compiled level holds twice (each lamp of the original levels: the SDK exported them twice) bakes with
+    twice its colour, as it did in the original - one object with suu_twins, or two objects of an older
+    decompile. -> [dict]"""
     out = []
     if not part_text:
         return out
     vec = lambda v: np.array([float(x) for x in v.split(",")], np.float64)  # noqa: E731
-    seen = set()
+    seen = {}
     for sect, o in sdk.parse_ltx(part_text).items():
         if not sect.startswith("object_") or sect.count("_") != 1 or "position" not in o:
             continue
@@ -196,72 +150,16 @@ def scene_lamps(part_text, scale=LAMP_SCALE):
         key = (typ, tuple(np.round(vec(o["position"]), 3)), round(rng, 3))
         if key in seen:                           # an older decompile: the level's twin record as a second object
             # (the first one of the part wins: the twins come later, and an edit went to the first or both)
+            seen[key]["copies"] += 1
             continue
-        seen.add(key)
-        out.append({"pos": vec(o["position"]), "color": col, "range": rng, "a": (a0, a1, a2),
-                    "falloff": 1.0 / (rng * den) if den > 0 else 0.0})
+        twins = [t for t in str(o.get("suu_twins", "")).split(",") if t.strip().isdigit()]
+        lp = {"pos": vec(o["position"]), "color": col, "range": rng, "a": (a0, a1, a2), "copies": 1 + len(twins),
+              "falloff": 1.0 / (rng * den) if den > 0 else 0.0}
+        seen[key] = lp
+        out.append(lp)
+    for lp in out:            # the SDK handed the original levels' lamps to xrLC twice: they baked twice as bright
+        lp["color"] = lp["color"] * lp.pop("copies")
     return out
-
-
-def lamps_of_records(ch6, scale=LAMP_SCALE):
-    """The run-time lamps of a compiled level (chunk 6; each lamp once) as scene_lamps gives them. -> [dict]"""
-    out, seen = [], set()
-    for q in range(0, len(ch6 or b"") - 107, 108):
-        typ = struct.unpack_from("<I", ch6, q + 4)[0]
-        if typ == 3:
-            continue
-        col = np.array(struct.unpack_from("<3f", ch6, q + 8), np.float64) * scale
-        pos = np.array(struct.unpack_from("<3f", ch6, q + 56), np.float64)
-        rng, _f, a0, a1, a2 = struct.unpack_from("<5f", ch6, q + 80)
-        key = (typ, tuple(np.round(pos, 3)), round(rng, 3))
-        if key in seen or rng <= 0 or col.max() <= 0:
-            continue
-        seen.add(key)
-        rng *= 1.1
-        den = a0 + a1 * rng + a2 * rng * rng
-        out.append({"pos": pos, "color": col, "range": rng, "a": (a0, a1, a2),
-                    "falloff": 1.0 / (rng * den) if den > 0 else 0.0})
-    return out
-
-
-def lamp_light(mesh, P, N, lamps, progress=None):
-    """Static light of the lamps at each point (xrLC's LightPoint for a point light: cosine x energy x
-    (1 / (a0 + a1 d + a2 d^2) - d x falloff), seen from the point). -> rgb (n, 3), not clipped"""
-    from .raycast import ANY
-    rgb = np.zeros((len(P), 3))
-    if not lamps or not len(P):
-        return rgb
-    P = np.asarray(P, np.float64)
-    N = np.asarray(N, np.float64)
-    for li, L in enumerate(lamps):
-        if progress:
-            progress(li / len(lamps))
-        d = L["pos"] - P
-        sq = (d * d).sum(1)
-        near = np.nonzero(sq < L["range"] ** 2)[0]
-        if not len(near):
-            continue
-        R = np.sqrt(sq[near])
-        Ld = d[near] / np.maximum(R, 1e-6)[:, None]
-        cos = (Ld * N[near]).sum(1)
-        ok = cos > 0
-        near, R, Ld, cos = near[ok], R[ok], Ld[ok], cos[ok]
-        if not len(near):
-            continue
-        a0, a1, a2 = L["a"]
-        att = cos * (1.0 / np.maximum(a0 + a1 * R + a2 * R * R, 1e-6) - R * L["falloff"])
-        ok = att > 1e-4
-        near, R, Ld, att = near[ok], R[ok], Ld[ok], att[ok]
-        if not len(near):
-            continue
-        o = P[near] + N[near] * 0.02
-        seg = L["pos"] - o
-        # up to the lamp but not into its own housing (the last 15 cm)
-        tmax = np.clip(1.0 - 0.15 / np.maximum(R, 0.16), 0.0, 1.0)
-        t, _ = mesh.cast(o, seg, tmax, ANY)
-        vis = t < 0
-        rgb[near[vis]] += att[vis, None] * L["color"][None, :]
-    return rgb
 
 
 class _Buffers:
@@ -307,6 +205,26 @@ class _Buffers:
             ib.append(struct.pack("<I", len(a)) + a.astype("<u2").tobytes())
         return (_chunk(1, header or struct.pack("<HH", 14, 0)) + _chunk(9, b"".join(vb)) + _chunk(10, b"".join(ib))
                 + _chunk(11, struct.pack("<I", 0)))
+
+
+def lamps_of_records(ch6, scale=LAMP_SCALE):
+    """The run-time lamps of a compiled level (chunk 6; every record, twins too: each baked) as scene_lamps gives
+    them. -> [dict]"""
+    out = []
+    for q in range(0, len(ch6 or b"") - 107, 108):
+        typ = struct.unpack_from("<I", ch6, q + 4)[0]
+        if typ == 3:
+            continue
+        col = np.array(struct.unpack_from("<3f", ch6, q + 8), np.float64) * scale
+        pos = np.array(struct.unpack_from("<3f", ch6, q + 56), np.float64)
+        rng, _f, a0, a1, a2 = struct.unpack_from("<5f", ch6, q + 80)
+        if rng <= 0 or col.max() <= 0:
+            continue                             # each record bakes, twins too (as in the original)
+        rng *= 1.1
+        den = a0 + a1 * rng + a2 * rng * rng
+        out.append({"pos": pos, "color": col, "range": rng, "a": (a0, a1, a2),
+                    "falloff": 1.0 / (rng * den) if den > 0 else 0.0})
+    return out
 
 
 def portals_from_part(data, n_sectors):
@@ -466,7 +384,15 @@ def build(read_raw, read_game, level_rel, level_dir, progress=None, lightmaps=Tr
     (the original level's lightmap density per texture comes from there). -> ({file in gamedata: bytes}, report)"""
     from . import raycast
 
+    import time as _time
+    timing, _ph = {}, [None, _time.perf_counter(), _time.perf_counter()]
+
     def step(i, n, what, frac=0.0):
+        if what != _ph[0]:                  # seconds per phase, for the report
+            now = _time.perf_counter()
+            if _ph[0]:
+                timing[_ph[0]] = round(timing.get(_ph[0], 0.0) + now - _ph[1], 1)
+            _ph[0], _ph[1] = what, now
         if progress:
             progress(i + frac, n, what)
     step(0, 7, "scene")
@@ -550,14 +476,15 @@ def build(read_raw, read_game, level_rel, level_dir, progress=None, lightmaps=Tr
         x = lib.get(xn, {})
         key = (s.get("shader", ""), s.get("texture", ""), s.get("gamemtl", ""), bool(x.get("collision", True)),
                bool(x.get("rendering", True)), bool(x.get("cast_shadow", True)),
-               float(x.get("density", 1.0) or 1.0), s.get("xrlc", "").lower() in ("", "default"))
+               float(x.get("density", 1.0) or 1.0), s.get("xrlc", "").lower() in ("", "default"),
+               float(x.get("ambient", 0.0) or 0.0), float(x.get("translucency", 0.0) or 0.0))
         if key not in surf_key:
             surf_key[key] = len(surfs)
             eng = (key[0] or "default").lower()
             imp = eng not in LMAP_ENGINES and implicit(key[1])
             surfs.append({"shader": key[0], "texture": key[1], "gamemtl": key[2], "collision": key[3], "rendering": key[4],
                           "lmap": lightmaps and eng in LMAP_ENGINES and not x.get("vertex", False),
-                          "implicit": imp, "shadow": key[5],
+                          "implicit": imp, "shadow": key[5], "amb": key[8], "trans": key[9],
                           # a decompiled surface ('default'): the original level's density of its texture
                           "density": base_dens.get(key[1].lower(), key[6]) if key[7] else key[6]})
         return surf_key[key]
@@ -665,7 +592,12 @@ def build(read_raw, read_game, level_rel, level_dir, progress=None, lightmaps=Tr
     cv = tris[first].astype(np.float32)
     cfaces = inv.reshape(-1, 3)
     good = (cfaces[:, 0] != cfaces[:, 1]) & (cfaces[:, 1] != cfaces[:, 2]) & (cfaces[:, 0] != cfaces[:, 2])
-    mats = np.array([mtl.get(surfs[s]["gamemtl"].lower(), 0) for s in np.concatenate(cS)], np.uint32)
+    # a dynamic material (objects\*, creatures\*: physics objects) is not allowed in level.cform - the game stops
+    # with "Game material 'N' not found"; such a face gets the default material
+    _gmf = sdk.read_gamemtl_flags(read_game("gamemtl.xr") or b"")
+    _dflt = mtl.get("default", 0)
+    mats = np.array([(lambda i: _dflt if _gmf.get(i, 0) & sdk.GM_DYNAMIC else i)(mtl.get(surfs[s]["gamemtl"].lower(), _dflt))
+                     for s in np.concatenate(cS)], np.uint32)
     secs = np.concatenate(cSec).astype(np.uint32)
     ff = np.zeros((int(good.sum()), 4), np.uint32)
     ff[:, :3] = cfaces[good]
@@ -689,26 +621,27 @@ def build(read_raw, read_game, level_rel, level_dir, progress=None, lightmaps=Tr
             lP.append(corners[c])
             lC.append(s_clear[sids][c])
     mesh = ShadowScene(np.concatenate(lP), np.concatenate(lC))
+    if DEBUG_RCAST is not None:          # tests and analysis: which surface each shadow face is
+        lS = [FS[s_shad[FS]]] + [sids[s_shad[sids]] for _ob, _c, sids in mu_world if s_shad[sids].any()]
+        DEBUG_RCAST.update(tris=np.concatenate(lP), clear=np.concatenate(lC), sid=np.concatenate(lS), surfs=surfs)
     part_dir_ = level_rel[:-len(".level")] + "/"
     _lp = read_raw(part_dir_ + "light.part")
-    try:
-        lamp_scale = float(lvl_opts.get("build_params", {}).get("lamp_scale", LAMP_SCALE))
-    except ValueError:
-        lamp_scale = LAMP_SCALE
-    lamps = scene_lamps(_lp.decode("cp1251", "replace") if _lp else "", lamp_scale)
-    # ---- static light of lamps the level no longer has (static-only ones), carried from the original
-    carry = None
-    if base_read is not None:
-        from . import static_carry
-        pts = static_carry.original_points(base_read, level_dir)
-        b6 = None
-        blv = base_read(level_dir + "level")
-        if pts is not None and blv:
-            btop = {c: (o, s_) for c, o, s_ in _chunks(blv, 0, len(blv))}
-            b6 = blv[btop[6][0]:btop[6][0] + btop[6][1]] if 6 in btop else b""
-            res = pts[2] - lamp_light(mesh, pts[0], pts[1], lamps_of_records(b6, lamp_scale))
-            keep = res.max(1) >= static_carry.MIN_RGB
-            carry = static_carry.Carry(pts[0][keep], pts[1][keep], np.clip(res[keep], 0, 1))
+    bp = dict(lvl_opts.get("build_params", {}))
+    import os as _os2                     # SUU_BUILD_PARAMS="lm_jitter=1,hemi_quality=2": over the .level's (tests)
+    for kv in filter(None, _os2.environ.get("SUU_BUILD_PARAMS", "").split(",")):
+        k_, _e, v_ = kv.partition("=")
+        bp[k_.strip()] = v_.strip()
+
+    if not native_rays():                 # the Python ray caster: the old, lighter defaults
+        for k_, v_ in DRAFT.items():
+            bp.setdefault(k_, v_)
+
+    def _bp(key, default, cast=float):
+        try:
+            return cast(bp.get(key, default))
+        except (TypeError, ValueError):
+            return default
+    lamps = scene_lamps(_lp.decode("cp1251", "replace") if _lp else "", _bp("lamp_scale", 1.0))
     sun_dir = None
     lt = old_chunk(6)
     if lt:
@@ -716,6 +649,40 @@ def build(read_raw, read_game, level_rel, level_dir, progress=None, lightmaps=Tr
             if struct.unpack_from("<I", lt, qq + 4)[0] == 3:
                 sun_dir = np.array(struct.unpack_from("<3f", lt, qq + 68), np.float64)
                 break
+    # xrLC's static lights as the SDK makes them ([build_params]: hemi_quality 1-3, sun_quality 0-3, lm_jitter 1/4/9)
+    from . import xrlc_light as xl
+    # which game's xrLC: SoC levels keep a level.gct of their own, Clear Sky and Call of Pripyat do not
+    xrlc_game = str(bp.get("xrlc", "")).lower() or ("soc" if (read_game(level_dir + "level.gct") or
+                                                       (base_read and base_read(level_dir + "level.gct"))) else "cs")
+    LS = xl.Lights(sun_dir, lamps, _bp("hemi_quality", HEMI_QUALITY, int), _bp("sun_quality", SUN_QUALITY, int),
+                   falloff=xrlc_game != "soc")
+    jitter = _bp("lm_jitter", LM_JITTER, int)
+    # ---- static light of lamps the level no longer has (static-only ones), carried from the original
+    carry = None
+    carry_far = None
+    base_mu = {}
+    if base_read is not None:
+        from . import static_carry
+        base_r = static_carry.parse_base(base_read, level_dir)
+        base_mu = static_carry.mu_factors(base_r)
+        pts = static_carry.original_points(base_read, level_dir, base_r)
+        blv = base_read(level_dir + "level")
+        if pts is not None and blv:
+            btop = {c: (o, s_) for c, o, s_ in _chunks(blv, 0, len(blv))}
+            b6 = blv[btop[6][0]:btop[6][0] + btop[6][1]] if 6 in btop else b""
+            LB = xl.Lights(sun_dir, lamps_of_records(b6, 1.0), 1, 0, falloff=xrlc_game != "soc")
+            carry = static_carry.carry_of(mesh, LS, LB, pts)    # its static-only lamps (rgb) and $hemi lamps
+    if carry is None:            # a level brought from another engine: its baked light as points (metro_scene)
+        _cl = read_raw(part_dir_ + CARRY_FILE)
+        if _cl:
+            import io as _io
+            from . import static_carry
+            _z = np.load(_io.BytesIO(_cl))
+            _cs = _bp("carry_scale", 1.0)         # [build_params] carry_scale: brighter / darker carried light
+            _v = np.c_[np.clip(_z["rgb"] * _cs, 0, 1), _z["hemi"]]
+            carry = static_carry.Carry(_z["pos"], _z["nor"], _v)
+            # props stand away from the walls the light was baked on: within 1.5 m, any way it faces
+            carry_far = static_carry.Carry(_z["pos"][::8], _z["nor"][::8], _v[::8], cell=1.5, facing=-2.0)
     # ---- render batches: sector x surface x cell, vertices welded by position, normal and uv
     step(3, 7, "batches")
     ri = np.nonzero(rend)[0]
@@ -749,8 +716,8 @@ def build(read_raw, read_game, level_rel, level_dir, progress=None, lightmaps=Tr
     lm_idx = [i for i, b in enumerate(batches) if surfs[b["surf"]]["lmap"]]
     if lm_idx:
         step(4, 7, "lightmaps")
-        lm_files, lm_report = _lightmaps(batches, lm_idx, surfs, ppm, mesh, sun_dir, old_shader_form(shaders),
-                                         level_dir, lambda f: step(4, 7, "lightmaps", f), lamps, carry)
+        lm_files, lm_report = _lightmaps(batches, lm_idx, surfs, ppm, mesh, LS, old_shader_form(shaders),
+                                         level_dir, lambda f: step(4, 7, "lightmaps", f), jitter, carry)
         allP = [b["P"] for b in batches]
         allN = [b["N"] for b in batches]
         nv = 0
@@ -764,14 +731,23 @@ def build(read_raw, read_game, level_rel, level_dir, progress=None, lightmaps=Tr
     # ---- light per vertex
     step(4, 7, "light")
     P_all, N_all = np.concatenate(allP), np.concatenate(allN)
-    try:
-        sky_n = int(lvl_opts.get("build_params", {}).get("sky_dirs", SKY))
-    except ValueError:
-        sky_n = SKY
-    sky, sun = light_points(mesh, P_all, N_all, sun_dir, lambda f: step(4, 7, "light", f), sky_dirs=sky_n)
-    lamp_rgb = lamp_light(mesh, P_all, N_all, lamps)
+    # xrLight.cpp: rgb and sun x 0.5; the hemisphere as LightPoint sums it (xrPhase_AdaptiveHT)
+    lamp_rgb, sun, sky = xl.light_point(mesh, P_all, N_all, LS, progress=lambda f: step(4, 7, "light", f))
+    lamp_rgb *= 0.5
+    sun *= 0.5
     if carry is not None:
-        lamp_rgb += carry.at(P_all, N_all)
+        ca = carry.at(P_all, N_all)
+        if carry_far is not None:
+            miss = ~ca.any(1)
+            if miss.any():
+                ca[miss] = carry_far.at(P_all[miss], N_all[miss])
+        lamp_rgb += ca[:, :3]
+        sky = sky + ca[:, 3]
+    # xrPhase_AdaptiveHT: the vertices' hemisphere x 0.5, then u_SmoothVertColors(5) over each vertex's ring
+    sky = sky * 0.5
+    for b in batches:
+        a_, z_ = b["v0"], b["v0"] + len(b["P"])
+        sky[a_:z_] = xl.smooth_ring(sky[a_:z_], b["F"], b["P"], 5)
     # ---- visuals
     step(5, 7, "visuals")
     bufs = _Buffers([DECL_VERT, DECL_TREE, DECL_LMAP], [32, 32, 32])
@@ -794,12 +770,8 @@ def build(read_raw, read_game, level_rel, level_dir, progress=None, lightmaps=Tr
         P, N, UV, F = b["P"], b["N"], b["UV"], b["F"]
         T, B = _basis(P, N, UV, F)
         a, z = b["v0"], b["v0"] + len(P)
-        if "UV2" in b:
-            hemi = np.clip(sky[a:z] * 255, 0, 255).astype(np.uint8)
-            sn = np.clip(sun[a:z] * 255, 0, 255).astype(np.uint8)
-        else:                                            # lit per vertex: as the original's vertex colours
-            hemi = np.clip((VX_HEMI[0] + VX_HEMI[1] * sky[a:z]) * 255, 0, 255).astype(np.uint8)
-            sn = np.clip((VX_SUN[0] + VX_SUN[1] * sun[a:z]) * 255, 0, 255).astype(np.uint8)
+        hemi = np.clip(sky[a:z] * 255 + 0.5, 0, 255).astype(np.uint8)
+        sn = np.clip(sun[a:z] * 255 + 0.5, 0, 255).astype(np.uint8)
         tu, fu = _tc24(UV[:, 0])
         tv, fv = _tc24(UV[:, 1])
         rec = np.zeros((len(P), 32), np.uint8)
@@ -849,6 +821,13 @@ def build(read_raw, read_game, level_rel, level_dir, progress=None, lightmaps=Tr
                 cl_.append(s_clear[sids_][c_])
             if sum(len(x) for x in sc_):
                 self_mesh = ShadowScene(np.concatenate(sc_), np.concatenate(cl_))
+        # its vert_ambient as the original was built (decompiled models carry no xrLC shader): from the original's
+        # factor at the same vertices against ours without ambient, after the parts below are lit (two passes)
+        import re as _re
+        mid_ = _re.search(r"_mu_(\d+)$", ref.replace("\\", "/").rsplit("/", 1)[-1])
+        own_amb = any(surfs[g_]["amb"] > 0 for g_ in mm["sids"])       # trees: their flora shaders have it already
+        orig_mu = base_mu.get(int(mid_.group(1))) if (mid_ and not own_amb) else None
+        pend = []
         for m in o["meshes"]:
             Fm = np.asarray(m["faces"], np.int64)
             if not len(Fm):
@@ -881,29 +860,51 @@ def build(read_raw, read_game, level_rel, level_dir, progress=None, lightmaps=Tr
                     low = np.array([(P[:, 0].min() + P[:, 0].max()) / 2, lo[1], (P[:, 2].min() + P[:, 2].max()) / 2])
                     ysz = max(P[:, 1].max() - lo[1], 1e-6)
                     frac = ((P[:, 1] - low[1]) / ysz + np.linalg.norm(P - low, axis=1) / ysz) / 2
-                    rec = np.zeros((len(P), 32), np.uint8)
-                    rec[:, 0:12] = P.astype("<f4").view(np.uint8).reshape(-1, 12)
-                    if self_mesh is not None:
-                        fac, _sun = light_points(self_mesh, P, N, sun_dir, reach=200.0, sky_dirs=16)
+                    amb0 = surfs[gsid]["amb"] if orig_mu is None else 0.0
+                    if self_mesh is not None:          # xrMU_Model::calc_lighting: hemi only, + ambient, x 0.5
+                        fac0 = xl.mu_light(self_mesh, P, N, LS, np.full(len(P), amb0), rgb=False, sun=False,
+                                           rng=np.random.default_rng(len(P)))[:, 4]
                     else:
-                        fac = np.ones(len(P))
-                    rec[:, 12:16] = _u8vec(N, np.clip(fac * 255 + 0.5, 0, 255).astype(np.uint8))
-                    rec[:, 16:20] = _u8vec(T, 0)
-                    rec[:, 20:24] = _u8vec(B, 0)
-                    tc = np.zeros((len(P), 4), np.int64)
-                    tc[:, 0] = np.floor(UV[:, 0] * 2048)
-                    tc[:, 1] = np.floor(UV[:, 1] * 2048)
-                    tc[:, 2] = np.floor(frac * 2048)
-                    rec[:, 24:32] = np.clip(tc, -32768, 32767).astype("<i2").view(np.uint8).reshape(-1, 8)
-                    vb, vs = bufs.add_vertices(1, rec.tobytes())
-                    ib, is_ = bufs.add_indices(F)
-                    s = surfs[gsid]
-                    parts.append({"P": P, "N": N, "f": fac, "gsid": gsid, "sid": register(f"{s['shader'] or 'default'}/{s['texture']}"),
-                                  "g": (vb, vs, len(P), ib, is_, F.size)})
+                        fac0 = np.full(len(P), 0.5 * (LS.hemi_energy * len(LS.hemi_dirs) * 0.6 + amb0))
+                    pend.append((P, N, UV, F, T, B, frac, fac0, gsid))
+        amb_model = None
+        if orig_mu is not None and pend:
+            amb_model = static_carry.ambient_of(np.concatenate([q[0] for q in pend]),
+                                                np.concatenate([q[7] for q in pend]), orig_mu)
+        for P, N, UV, F, T, B, frac, fac0, gsid in pend:
+            amb_ = surfs[gsid]["amb"] if amb_model is None else amb_model
+            fac = fac0 + 0.5 * (amb_ - (surfs[gsid]["amb"] if orig_mu is None else 0.0))
+            trans_ = surfs[gsid]["trans"]
+            if amb_model is not None and amb_model != surfs[gsid]["amb"]:
+                # the library's shader of that ambient for such a surface (def_objects_lod: 0.1, translucency 0)
+                like = [x for x in lib.values() if abs(float(x.get("ambient", 0) or 0) - amb_model) < 1e-3
+                        and bool(x.get("vertex")) and bool(x.get("rendering", True))
+                        and bool(x.get("collision", True)) == surfs[gsid]["collision"]]
+                if like:
+                    trans_ = float(min(like, key=lambda x: len(x["name"])).get("translucency", 0) or 0)
+            if trans_ > 0:                     # the two sides of a leaf share light (vert_translucency)
+                gk = np.unique(np.round(P * 1000).astype(np.int64), axis=0, return_inverse=True)[1]
+                fac = xl.translucency(fac[:, None], gk.ravel(), np.full(len(P), trans_))[:, 0]
+            rec = np.zeros((len(P), 32), np.uint8)
+            rec[:, 0:12] = P.astype("<f4").view(np.uint8).reshape(-1, 12)
+            rec[:, 12:16] = _u8vec(N, np.clip(fac * 255 + 0.5, 0, 255).astype(np.uint8))
+            rec[:, 16:20] = _u8vec(T, 0)
+            rec[:, 20:24] = _u8vec(B, 0)
+            tc = np.zeros((len(P), 4), np.int64)
+            tc[:, 0] = np.floor(UV[:, 0] * 2048)
+            tc[:, 1] = np.floor(UV[:, 1] * 2048)
+            tc[:, 2] = np.floor(frac * 2048)
+            rec[:, 24:32] = np.clip(tc, -32768, 32767).astype("<i2").view(np.uint8).reshape(-1, 8)
+            vb, vs = bufs.add_vertices(1, rec.tobytes())
+            ib, is_ = bufs.add_indices(F)
+            s = surfs[gsid]
+            parts.append({"P": P, "N": N, "f": fac, "amb": np.full(len(P), amb_), "trans": np.full(len(P), trans_),
+                          "gsid": gsid, "sid": register(f"{s['shader'] or 'default'}/{s['texture']}"),
+                          "g": (vb, vs, len(P), ib, is_, F.size)})
         parts_of[ref] = parts
-    # the light of each placement (xrMU_Reference::calc_lighting): hemisphere, sun and lamps at some of its vertices
-    # in the level, then per channel the line through them against the vertex factor -> c_scale, c_bias (the game
-    # lights a vertex with factor x c_scale + c_bias)
+    # the light of each placement (xrMU_Reference::calc_lighting): its vertices lit in the level as the model's are
+    # (6 samples, ambient, x 0.5), then per channel the regression on the model's own factor -> c_scale, c_bias
+    # (the game lights a vertex with factor x c_scale + c_bias). Some of the vertices stand for all of them.
     MU_SAMPLES = 48
     samp_of = {}
     for ref, parts in parts_of.items():
@@ -912,41 +913,45 @@ def build(read_raw, read_game, level_rel, level_dir, progress=None, lightmaps=Tr
         P_ = np.concatenate([p["P"] for p in parts])
         N_ = np.concatenate([p["N"] for p in parts])
         f_ = np.concatenate([p["f"] for p in parts])
+        a_ = np.concatenate([p["amb"] for p in parts])
+        t_ = np.concatenate([p["trans"] for p in parts])
+        g_ = np.unique(np.round(P_ * 1000).astype(np.int64), axis=0, return_inverse=True)[1].ravel()
         k_ = np.random.default_rng(len(P_)).choice(len(P_), min(MU_SAMPLES, len(P_)), replace=False)
-        samp_of[ref] = (P_[k_], N_[k_], f_[k_])
-    sP, sN, owner = [], [], []
+        if (t_[k_] > 0).any():                 # the other side of each sampled leaf vertex too (translucency)
+            k_ = np.nonzero(np.isin(g_, g_[k_]))[0]
+            if len(k_) > 4 * MU_SAMPLES:
+                k_ = k_[:4 * MU_SAMPLES]
+        samp_of[ref] = (P_[k_], N_[k_], f_[k_], a_[k_], t_[k_], g_[k_])
+    sP, sN, sA, sT, sG, owner = [], [], [], [], [], []
     for k, ob in enumerate(mu_refs):
         if ob["ref"] not in samp_of:
             continue
         M = np.asarray(ob["matrix"], np.float64)
-        Ps, Ns, _f = samp_of[ob["ref"]]
+        Ps, Ns, _f, As, Ts, Gs = samp_of[ob["ref"]]
         Rn_ = np.linalg.inv(M[:3, :3]).T
         sP.append(Ps @ M[:3, :3] + M[3, :3])
         nw = Ns @ Rn_
         sN.append(nw / np.maximum(np.linalg.norm(nw, axis=1, keepdims=True), 1e-9))
+        sA.append(As)
+        sT.append(Ts)
+        sG.append(Gs)
         owner.append(np.full(len(Ps), k))
     mu_cs, mu_cb = {}, {}
     if sP:
-        sP, sN, owner = np.concatenate(sP), np.concatenate(sN), np.concatenate(owner)
-        sky_s, sun_s = light_points(mesh, sP, sN, sun_dir, sky_dirs=sky_n)
-        flora = np.array([any((surfs[p_["gsid"]]["shader"] or "").lower().startswith("flora")
-                              for p_ in parts_of.get(mu_refs[k]["ref"], [])) for k in range(len(mu_refs))]
-                         if mu_refs else [], bool)
-        tree_pt = flora[owner]
-        sky_b, sun_b = np.zeros(len(sP)), np.zeros(len(sP))
-        if tree_pt.any():
-            sky_b[tree_pt], sun_b[tree_pt] = light_points(mesh, sP[tree_pt], -sN[tree_pt], sun_dir, sky_dirs=sky_n)
-        cnt = np.maximum(np.bincount(owner, minlength=len(mu_refs)), 1)
-        open_k = np.clip(np.bincount(owner, sky_s, minlength=len(mu_refs)) / cnt / 0.1, 0.0, 1.0)[owner]
-        hemi_s = np.where(tree_pt, (TREE_HEMI[0] * open_k) + TREE_HEMI[1] * sky_s + TREE_HEMI[2] * sky_b,
-                          MU_HEMI[0] * open_k + MU_HEMI[1] * sky_s)
-        sunv_s = np.where(tree_pt, (TREE_SUN[0] * open_k) + TREE_SUN[1] * sun_s + TREE_SUN[2] * sun_b,
-                          MU_SUN[0] * open_k + MU_SUN[1] * sun_s)
-        rgb_s = lamp_light(mesh, sP, sN, lamps)
+        sP, sN, sA, owner = np.concatenate(sP), np.concatenate(sN), np.concatenate(sA), np.concatenate(owner)
+        sT, sG = np.concatenate(sT), np.concatenate(sG)
+        Y5 = xl.mu_light(mesh, sP, sN, LS, sA, rng=np.random.default_rng(7))        # r g b sun hemi
+        if (sT > 0).any():                                  # per placement: a leaf's sides share their light
+            Y5 = xl.translucency(Y5, owner.astype(np.int64) * (1 << 32) + sG, sT)
         if carry is not None:
-            rgb_s += carry.at(sP, sN)
-        rgb_s = np.clip(rgb_s, 0, 1)
-        Y = np.concatenate([rgb_s, np.clip(hemi_s, 0, 1)[:, None], np.clip(sunv_s, 0, 1)[:, None]], 1)
+            ca = carry.at(sP, sN)
+            if carry_far is not None:
+                miss = ~ca.any(1)
+                if miss.any():
+                    ca[miss] = carry_far.at(sP[miss], sN[miss])
+            Y5[:, :3] += ca[:, :3]
+            Y5[:, 4] += 0.5 * ca[:, 3]
+        Y = np.clip(np.stack([Y5[:, 0], Y5[:, 1], Y5[:, 2], Y5[:, 4], Y5[:, 3]], 1), 0, 1)   # r g b hemi sun
         order = np.argsort(owner, kind="stable")
         bounds = np.searchsorted(owner[order], np.arange(len(mu_refs) + 1))
         for k, ob in enumerate(mu_refs):
@@ -954,14 +959,7 @@ def build(read_raw, read_game, level_rel, level_dir, progress=None, lightmaps=Tr
             if not len(sel):
                 continue
             f = samp_of[ob["ref"]][2][:len(sel)]
-            y = Y[sel]
-            if f.std() < 0.02:
-                cs_, cb_ = np.zeros(5), y.mean(0)
-            else:
-                fm, ym = f.mean(), y.mean(0)
-                cs_ = ((f - fm)[:, None] * (y - ym)).sum(0) / ((f - fm) ** 2).sum()
-                cs_ = np.maximum(cs_, 0.0)                 # more of the sky never makes a vertex darker
-                cb_ = ym - cs_ * fm
+            cs_, cb_ = xl.mu_fit(f, Y[sel])
             mu_cs[k], mu_cb[k] = cs_.astype(np.float32), cb_.astype(np.float32)
     # LODs (the far pictures of trees and props): an unmoved placement keeps the compiled level's; a moved or new
     # one of a model that had one gets it carried over from a placement of the same model
@@ -1033,6 +1031,15 @@ def build(read_raw, read_game, level_rel, level_dir, progress=None, lightmaps=Tr
         d = read_raw(part_dir + name)
         return d.decode("cp1251", "replace") if d else ""
     lights6 = dp.lights_chunk(old_chunk(6) or b"", part("light.part"))
+    if not any(struct.unpack_from("<I", lights6, q + 4)[0] == 3 for q in range(0, len(lights6) - 107, 108)):
+        # R2 stops at load without a sun ("Where is sun?", CLight_DB::Load): a level with no old one (Metro) gets
+        # a directional record under the $sun controller - the weather sets its colour and direction in the game
+        sun = bytearray(108)
+        struct.pack_into("<II4f", sun, 0, 1, 3, 1.0, 1.0, 1.0, 1.0)      # as SoC escape's sun: controller 1
+        d = np.array([0.8403, -0.4226, 0.3395])
+        struct.pack_into("<3f", sun, 68, *(d / np.linalg.norm(d)))
+        struct.pack_into("<f", sun, 80, 1000.0)
+        lights6 = bytes(sun) + lights6
     glows7 = dp.glows_chunk(old_chunk(7) or b"", part("glow.part"))
     vis = b"".join(_chunk(k, p) for k, p in enumerate(visuals))
     sh = struct.pack("<I", len(shaders)) + b"".join(x.encode("cp1251", "replace") + b"\0" for x in shaders)
@@ -1053,6 +1060,13 @@ def build(read_raw, read_game, level_rel, level_dir, progress=None, lightmaps=Tr
               "shaders": len(shaders), "lightmaps": lm_report, "lmap_visuals": sum(1 for b in batches if "page" in b),
               "implicit_visuals": sum(1 for b in batches if "lm" in b), "lods_kept": report_lods[0],
               "lods_moved": report_lods[1], "lamps": len(lamps)}
+    step(7, 7, "done")
+    timing["total"] = round(_time.perf_counter() - _ph[2], 1)
+    report["timing"] = timing
+    report["quality"] = {"lm_jitter": jitter, "hemi_quality": _bp("hemi_quality", HEMI_QUALITY, int),
+                         "sun_quality": _bp("sun_quality", SUN_QUALITY, int), "xrlc": xrlc_game,
+                         "rays": _rays_kind(mesh),
+                         "threads": os.cpu_count()}
     return files, report
 
 
@@ -1067,7 +1081,7 @@ def old_shader_form(shaders):
     return "two"
 
 
-def _lightmaps(batches, lm_idx, surfs, ppm, mesh, sun_dir, form, level_dir, progress=None, lamps=(), carry=None):
+def _lightmaps(batches, lm_idx, surfs, ppm, mesh, LS, form, level_dir, progress=None, jitter=4, carry=None):
     """Charts, groups, pages and baking for the lightmapped batches; they are replaced in place by their groups (each
     with "page" and "UV2"). -> ({file: bytes}, report)"""
     from . import lightmap as lm
@@ -1178,17 +1192,21 @@ def _lightmaps(batches, lm_idx, surfs, ppm, mesh, sun_dir, form, level_dir, prog
         out.extend(new.get(i, [b]))
     batches[:] = out
 
-    def light(P, N, prog):
-        sky_, sun_ = light_points(mesh, P, N, sun_dir, prog)
-        rgb_ = lamp_light(mesh, P, N, lamps)
+    from . import xrlc_light as xl
+
+    def light(P, N, prog):                    # L_Direct: LightPoint x 0.5
+        rgb_, sun_, hemi_ = xl.light_point(mesh, P, N, LS, progress=prog)
+        rgb_ *= 0.5
         if carry is not None:
-            rgb_ += carry.at(P, N)
-        return sky_, sun_, rgb_
+            ca = carry.at(P, N)
+            rgb_ += ca[:, :3]
+            hemi_ = hemi_ + ca[:, 3]
+        return hemi_ * 0.5, sun_ * 0.5, rgb_
 
     def prog(pg, n, f):
         if progress:
             progress((pg + f) / max(1, n))
-    pages = lm.bake(atlas, items, light, prog)
+    pages = lm.bake(atlas, items, light, prog, jitter=jitter)
     files = {}
     for pg, (one, two) in pages.items():
         base = level_dir + f"lmap#{pg + 1}"

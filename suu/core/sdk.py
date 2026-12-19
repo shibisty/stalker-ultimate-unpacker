@@ -338,6 +338,24 @@ def read_gamemtl(data):
     return out
 
 
+GM_DYNAMIC = 1 << 8           # SGameMtl::flDynamic: a material of physics objects, not allowed in level.cform
+
+
+def read_gamemtl_flags(data):
+    """gamemtl.xr: {material ID: flags} (chunk 0x1001 of each material)"""
+    import struct as _st
+    top = chunks(data)
+    if 0x1002 not in top:
+        return {}
+    o, s = top[0x1002]
+    out = {}
+    for _c, mo, ms in chunk_list(data, o, o + s):
+        mc = chunks(data, mo, mo + ms)
+        if 0x1000 in mc and 0x1001 in mc:
+            out[_st.unpack_from("<I", data, mc[0x1000][0])[0]] = _st.unpack_from("<I", data, mc[0x1001][0])[0]
+    return out
+
+
 def read_gamemtl_names(data):
     """gamemtl.xr: the materials' names in file order."""
     return list(read_gamemtl(data).values())

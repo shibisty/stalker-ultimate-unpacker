@@ -2,6 +2,7 @@
 a single archive, or any folder. Archives (X-Ray and zip/7z/rar) also open in place as folders, nested ones too."""
 import hashlib
 import os
+import struct
 import re
 import threading
 
@@ -332,6 +333,17 @@ class VFS:
             self.archives.append(arc)
             for e in arc.entries:
                 self.root.add_file(arc.prefix + e.path, arc, e)
+        from . import foura                    # Metro (4A Engine): content.vfi / content.vfx with their data files
+        ix = foura.index_of(root)
+        if ix is not None:
+            try:
+                arc = foura.FourAArchive(ix)
+                arc.prefix = "content/"
+                self.archives.append(arc)
+                for e in arc.entries:
+                    self.root.add_file(arc.prefix + e.path, arc, e)
+            except (ArchiveError, OSError, ValueError, struct.error) as e:
+                self.errors.append(f"{os.path.basename(ix)}: {e}")
         for arc in ixray_addons(root, self.errors):   # IX-Ray: folder addons go over the archives
             self.archives.append(arc)
             for e in arc.entries:
@@ -348,6 +360,79 @@ class VFS:
             self.archives.append(arc)
             for e in arc.entries:
                 self.root.add_file(arc.prefix + e.path, arc, e)
+
+    def refresh(self, paths):
+        """Files written or deleted on disk after the mount (an export, a build): the folders holding them are
+        listed again - a new loose file wins over the archive's copy - and a deleted loose file falls back to the
+        archive it overrode (or leaves the tree)."""
+        want = {os.path.normcase(os.path.abspath(p)) for p in paths if p}
+        dirs = {os.path.dirname(p) for p in want}
+
+        def under(n, d):
+            return n.disk and d.startswith(os.path.normcase(os.path.abspath(n.disk)))
+
+        def walk(n):
+            if not n.is_dir:
+                return
+            here = os.path.normcase(os.path.abspath(n.disk)) if n.disk else None
+            if here in dirs:
+                n.listed = False
+                n.ensure_listed()
+                for key, c in list((n.children or {}).items()):
+                    if c.is_dir or not c.disk or os.path.normcase(os.path.abspath(c.disk)) not in want:
+                        continue
+                    if os.path.exists(c.disk):
+                        continue
+                    arc = next((a for a in self.archives if a.name == c.shadow), None)
+                    rel = c.path.lower()
+                    ent = next((e for e in arc.entries if (arc.prefix + e.path).lower() == rel), None) if arc else None
+                    if ent is not None:
+                        c.archive, c.entry, c.disk, c.shadow = arc, ent, None, None
+                    else:
+                        del n.children[key]
+            for c in list((n.children or {}).values()):
+                if c.is_dir and any(under(c, d) for d in dirs):
+                    walk(c)
+        walk(self.root)
+
+    def relist(self, vpaths):
+        """Like refresh, but by paths inside the tree ("<game>/gamedata/levels/x/level"): the folders holding them
+        are listed again from their own disk folder, whatever spelling the writer used for it (forward or back
+        slashes, a junction or a link to the Steam library). A loose file now wins over the archive's copy; one
+        that is gone falls back to the archive or leaves the tree."""
+        done = set()
+        for vp in vpaths:
+            d = vp.replace("\\", "/").rsplit("/", 1)[0] if "/" in vp else ""
+            n = self.find(d) if d else self.root
+            while n is None and "/" in d:                # a folder the export made: its nearest listed parent
+                d = d.rsplit("/", 1)[0]
+                n = self.find(d)
+            if n is None or id(n) in done:
+                continue
+            done.add(id(n))
+            self._relist_node(n)
+
+    def _relist_node(self, n):
+        if not n.is_dir:
+            return
+        if not n.disk and n.parent is not None and n.parent.disk:      # never listed from disk: its folder now
+            p = os.path.join(n.parent.disk, n.name)
+            if os.path.isdir(p):
+                n.disk = p
+        if not n.disk:
+            return
+        n.listed = False
+        n.ensure_listed()
+        for key, c in list((n.children or {}).items()):
+            if c.is_dir or not c.disk or os.path.exists(c.disk):
+                continue
+            arc = next((a for a in self.archives if a.name == c.shadow), None)
+            rel = c.path.lower()
+            ent = next((e for e in arc.entries if (arc.prefix + e.path).lower() == rel), None) if arc else None
+            if ent is not None:
+                c.archive, c.entry, c.disk, c.shadow = arc, ent, None, None
+            else:
+                del n.children[key]
 
     def prefetch(self, nodes):
         """Tell archives that can batch slow reads (files of a solid 7z) what will be read next."""

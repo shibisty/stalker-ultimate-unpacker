@@ -142,7 +142,10 @@ light themes, several languages. The formats are ported from the `@gmvjs/xray-v1
   only under collision that changed; objects standing on NPC routes are reported.
 - **Build the level (our xrLC).** The whole level from the SDK scene - geometry, `level.geomx`, props, collision,
   sectors; lightmaps (charts, packing, sky and sun per texel; terrain keeps its `_lm`) or light per vertex; no static
-  lamps or LODs yet. SoC escape: about 3 minutes on 2 cores with the Rust ray caster.
+  lamps or LODs yet. Release quality as the SDK (9 samples per texel, sky dome 3, sun 7x7); the shadow rays run in
+  Rust (a BVH, every core): SoC escape in 13 minutes on 2 cores (was 50 at the lower quality before). Without the Rust
+  module the build falls back to draft quality. With an NVIDIA card (RTX 20xx or newer, the driver is enough) the
+  rays run on the GPU through CUDA (`suu/core/cuda_light.py`, `native/xrlc_light.ptx`); `SUU_GPU=0` turns it off.
 - **Profile and saves.** Settings (language, theme, window, recent sources, folders, cache) live in `unpacker.ini`
   next to the program (when it can be written; else in the user's settings folder; `SUU_PROFILE` points elsewhere);
   the first start takes over the old registry settings. Every opened source - a game folder, an archive, a model
@@ -285,10 +288,10 @@ slower.
 
 ### Rust module
 
-The heaviest loops (grass placement, particles) are written in Rust in `native_rs/` and built into
+The heaviest loops (grass placement, particles, the lighting compiler's rays) are written in Rust in `native_rs/` and built into
 `suu/core/native/suu_native.pyd`. It needs Rust (https://rustup.rs; on Windows also the Visual Studio Build Tools
 with C++). `run.bat` builds the module on the first start, `build_rust.bat` rebuilds it after changes, and the
-package build scripts call `scripts/build_rust.py` too. Without the module the program runs its Python versions, only
+package build scripts call `scripts/build_rust.py` too; `run.bat` rebuilds it when its sources are newer. Without the module the program runs its Python versions, only
 slower (grass of a large level: 9.8 s instead of 0.5 s). How the crate is laid out and how to add a function:
 `docs/RUST.md` (Russian).
 
@@ -488,7 +491,8 @@ Testing was done on real game files. Read sample: about every 40th file of each 
     suu/core/particles.py        particles.xr (effects, groups, action lists), level.ps_static
     suu/core/particles_sim.py    particle effects and groups run the engine's way -> sprites
     suu/core/fast.py             loads the Rust module suu_native (or None)
-    native_rs/                   the Rust crate suu_native: grass (grass.rs), particles (particles.rs)
+    native_rs/                   the Rust crate suu_native: grass (grass.rs), particles (particles.rs), xrLC rays (bvh.rs)
+    suu/core/cuda_light.py       xrLC rays on an NVIDIA card (CUDA driver API, native/xrlc_light.cu -> .ptx)
     suu/ui/particles_view.py     the particle library browser with a live preview
     suu/core/sdk_scene.py   SDK scene -> meshes and objects for the view; saving moved objects
     suu/core/xform.py       X-Ray rotations (HPB) and placement matrices

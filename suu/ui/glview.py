@@ -45,7 +45,8 @@ void main() {
 # stored at half range like the engine does). u_dmode: 0 no detail, 1 one detail texture, 2 four by the terrain mask.
 FS = """#version 120
 uniform sampler2D u_tex; uniform sampler2D u_lm; uniform sampler2D u_det; uniform sampler2D u_mask;
-uniform sampler2D u_dt1; uniform sampler2D u_dt2; uniform sampler2D u_dt3;
+uniform sampler2D u_dt1; uniform sampler2D u_dt2; uniform sampler2D u_dt3; uniform sampler2D u_lm2;
+uniform float u_has_lm2;
 uniform float u_has_tex; uniform float u_aref; uniform float u_alpha; uniform vec3 u_color;
 uniform float u_lit; uniform float u_has_lm; uniform float u_lm_sun; uniform float u_dmode; uniform float u_dscale; uniform float u_bright;
 varying vec3 v_nor; varying vec2 v_uv; varying vec2 v_uv2; varying vec4 v_light; varying float v_sun;
@@ -68,6 +69,10 @@ void main() {
     if (u_has_lm > 0.5) {
       vec4 lm = texture2D(u_lm, v_uv2); st = lm.rgb;
       if (u_lm_sun > 0.5) sun = lm.a; else { sun = 0.0; hemi = 0.0; }   // early builds: RGB is all the light
+      if (u_has_lm2 > 0.5 && u_lm_sun > 0.5) {   // the sky from _2, as R2 takes it: legacy = grey rgb (alpha = sun,
+        vec4 l2 = texture2D(u_lm2, v_uv2);        // as _1's), CS / CoP = alpha (rgb = sun)
+        hemi = abs(l2.a - lm.a) <= abs(l2.r - lm.a) ? l2.r : l2.a;
+      }
     }
     light = 2.0 * (st + hemi * vec3(0.46, 0.50, 0.56) + sun * vec3(0.80, 0.73, 0.62)) * u_bright;
   } else {
@@ -78,9 +83,9 @@ void main() {
 }
 """
 VERTEX = sc.VERTEX
-SAMPLERS = ("u_tex", "u_lm", "u_det", "u_mask", "u_dt1", "u_dt2", "u_dt3")
+SAMPLERS = ("u_tex", "u_lm", "u_det", "u_mask", "u_dt1", "u_dt2", "u_dt3", "u_lm2")
 UNIFORMS = SAMPLERS + ("u_mvp", "u_color", "u_bright", "u_has_tex", "u_aref", "u_alpha", "u_lit", "u_dmode", "u_dscale",
-                       "u_has_lm", "u_lm_sun")
+                       "u_has_lm", "u_lm_sun", "u_has_lm2")
 GRASS_DIST = 150.0     # metres: grass further away is not drawn (the game fades it out much closer)
 UPLOAD_SLICE = 8 << 20
 SPARE_V, SPARE_I = 1 << 18, 1 << 20     # room on the card for objects placed later (vertices, indices)
@@ -1127,14 +1132,7 @@ class GLView(QOpenGLWidget):
             self.yaw, self.pitch, self.dist = 0.6, 0.25, self.radius * 2.6
         else:
             # overview from outside, looking down at the middle of the level; the other views: top, front, side
-            r = self.radius
-            self.cams = [Camera(yaw=0.6, pitch=-0.6), Camera(yaw=0.0, pitch=-1.5697, ortho=True, osize=r * 0.6),
-                         Camera(yaw=0.0, pitch=0.0, ortho=True, osize=r * 0.4), Camera(yaw=-math.pi / 2, pitch=0.0, ortho=True, osize=r * 0.4)]
-            self.cams[1].face, self.cams[2].face, self.cams[3].face = "cube.top", "cube.front", "cube.right"
-            for k, cam in enumerate(self.cams):
-                cp = math.cos(cam.pitch)
-                d = QVector3D(math.sin(cam.yaw) * cp, math.sin(cam.pitch), -math.cos(cam.yaw) * cp)
-                cam.eye = self.center - d * (r * (1.1 if k == 0 else 1.5))
+            self.cams = [self.default_cam(k) for k in range(4)]
             self.speed = max(self.radius / 12, 3.0)
         self.hint.hide()
         for a in self.level_actions:
@@ -1568,17 +1566,54 @@ class GLView(QOpenGLWidget):
         return QVector3D(math.sin(cam.yaw) * cp, math.sin(cam.pitch), -math.cos(cam.yaw) * cp)
 
     def view_face(self, i, face):
-        """A view looks at the scene from a side of the navigation cube (orthographic), at what it looked at."""
-        cam = self.cams[i]
-        for key, (label, yaw, pitch) in CUBE_FACES.items():
+        """A face of the navigation cube: the view looks at it straight (see view_dir)."""
+        for key, (label, _yaw, _pitch) in CUBE_FACES.items():
             if label == face:
-                dist = cam.osize / math.tan(math.radians(30)) if cam.ortho else 30.0
-                target = cam.eye + self._dir(cam) * dist
-                cam.yaw, cam.pitch, cam.ortho, cam.face = yaw, pitch, True, face
-                cam.osize = dist * math.tan(math.radians(30))
-                cam.eye = target - self._dir(cam) * max(dist, self.radius * 1.5)
-                self.update()
+                self.view_dir(i, key)
                 return
+
+    def default_cam(self, k):
+        """View k's camera as a freshly opened level has it: 0 - overview from outside, 1 - top, 2 - front,
+        3 - right (orthographic), all aimed at the middle of the level."""
+        r = self.radius
+        st = (self._scene or {}).get("start") if k % 4 == 0 else None
+        if st:                                  # a level with a start point (Metro's player): standing there
+            (x, y, z), (fx, _fy, fz) = st
+            cam = Camera(eye=QVector3D(float(x), float(y) + 1.7, float(-z)), yaw=math.atan2(fx, fz), pitch=-0.05)
+            cam.face = None
+            return cam
+        cam = [Camera(yaw=0.6, pitch=-0.6), Camera(yaw=0.0, pitch=-1.5697, ortho=True, osize=r * 0.6),
+               Camera(yaw=0.0, pitch=0.0, ortho=True, osize=r * 0.4),
+               Camera(yaw=-math.pi / 2, pitch=0.0, ortho=True, osize=r * 0.4)][k % 4]
+        cam.face = (None, "cube.top", "cube.front", "cube.right")[k % 4]
+        cp = math.cos(cam.pitch)
+        d = QVector3D(math.sin(cam.yaw) * cp, math.sin(cam.pitch), -math.cos(cam.yaw) * cp)
+        cam.eye = self.center - d * (r * (1.1 if k % 4 == 0 else 1.5))
+        return cam
+
+    def reset_view(self, i):
+        """The view back to how a freshly opened level shows it (position, turn, projection)."""
+        if self.mode == "fly":
+            self.cams[i] = self.default_cam(i)
+        else:
+            self.cams[0] = Camera()
+            self.yaw, self.pitch, self.dist = 0.6, 0.25, self.radius * 2.6
+        self.update()
+
+    def _set_turn(self, i, yaw, pitch):
+        """The camera turned to yaw / pitch, nothing else changed: in flight it turns where it stands, over a model it
+        goes round what it looks at at the same distance; perspective or orthographic as it was."""
+        cam = self.cams[i]
+        pitch = max(-1.5697, min(1.5697, pitch))
+        if self.mode == "fly":
+            cam.yaw, cam.pitch = yaw, pitch
+        else:
+            dist = cam.osize / math.tan(math.radians(30)) if cam.ortho else max(self.radius * 1.5, 1.0)
+            target = cam.eye + self._dir(cam) * dist
+            cam.yaw, cam.pitch = yaw, pitch
+            cam.eye = target - self._dir(cam) * dist
+        cam.face = None
+        self.update()
 
     def toggle_ortho(self, i):
         cam = self.cams[i]
@@ -1738,7 +1773,10 @@ class GLView(QOpenGLWidget):
             lm = self._tex.get(b["tex"][1]) if not self.wire else None   # lightmaps stay on with textures off
             self._u("u_has_lm", 1.0 if lm else 0.0)
             self._u("u_lm_sun", b["lm_sun"])
-            for unit, t in ((0, tex), (1, lm)) + tuple((u, tx[u] if dmode else None) for u in (2, 3, 4, 5, 6)):
+            lm2 = self._tex.get(b["tex"][7]) if (lm is not None and len(b["tex"]) > 7 and b["tex"][7]) else None
+            self._u("u_has_lm2", 1.0 if lm2 else 0.0)
+            for unit, t in (((0, tex), (1, lm)) + tuple((u, tx[u] if dmode else None) for u in (2, 3, 4, 5, 6))
+                            + ((7, lm2),)):
                 if t is not None and bound[unit] is not t:
                     t.bind(unit)
                     bound[unit] = t
@@ -3098,6 +3136,15 @@ void main() {
             qp.drawPolygon(poly)
             hit = QPolygonF([QPointF(ax - 9, ay - 9), QPointF(ax + 9, ay - 9), QPointF(ax + 9, ay + 9), QPointF(ax - 9, ay + 9)])
             hits.append((hit, name, None))
+        hx, hy = cx - r, cy - r                         # "home": the view as a freshly opened level has it
+        hl = hover is not None and hover[0] == i and hover[1] == "home"
+        qp.setPen(QPen(QColor(20, 24, 28), 1))
+        qp.setBrush(QColor(255, 200, 110, 240) if hl else QColor(220, 226, 234, 200))
+        roof = QPolygonF([QPointF(hx - 6, hy), QPointF(hx, hy - 6), QPointF(hx + 6, hy), QPointF(hx + 4, hy),
+                          QPointF(hx + 4, hy + 5), QPointF(hx - 4, hy + 5), QPointF(hx - 4, hy)])
+        qp.drawPolygon(roof)
+        hits.append((QPolygonF([QPointF(hx - 8, hy - 8), QPointF(hx + 8, hy - 8), QPointF(hx + 8, hy + 8),
+                                QPointF(hx - 8, hy + 8)]), "home", None))
         self._cube_hits[i] = hits[::-1]              # nearest first for clicks (the arrows first)
 
     def _cube_at(self, vi, pos):
@@ -3107,67 +3154,32 @@ void main() {
         return None
 
     def view_dir(self, i, n, face=None):
-        """View i looks along -n (n: X-Ray direction from what it looks at towards the eye - a face, edge or corner
-        of the navigation cube), at what it looked at. Faces turn the view orthographic, as before."""
+        """A face, edge or corner of the navigation cube (n: X-Ray direction from what is looked at towards the eye):
+        the view looks along -n exactly - the game's own axes, so 0 / 45 / 90 degrees from them."""
         n = np.asarray(n, np.float64)
         n = n / (np.linalg.norm(n) or 1)
-        cam = self.cams[i]
-        dist = cam.osize / math.tan(math.radians(30)) if cam.ortho else 30.0
-        target = cam.eye + self._dir(cam) * dist
         f = np.array([-n[0], -n[1], n[2]])          # the GL forward
-        pitch = max(-1.5697, min(1.5697, math.asin(max(-1.0, min(1.0, f[1])))))
-        if abs(f[1]) > 0.999:
-            yaw = cam.yaw                            # straight down or up: the view keeps its turn
-        else:
-            yaw = math.atan2(f[0], -f[2])
-        cam.yaw, cam.pitch = yaw, pitch
-        if face is not None:
-            cam.ortho = True
-        cam.face = face
-        if cam.ortho:
-            cam.osize = dist * math.tan(math.radians(30))
-        cam.eye = target - self._dir(cam) * max(dist, self.radius * 1.5 if face else dist)
-        self.update()
+        pitch = math.asin(max(-1.0, min(1.0, f[1])))
+        yaw = self.cams[i].yaw if abs(f[1]) > 0.999 else math.atan2(f[0], -f[2])
+        self._set_turn(i, yaw, pitch)
 
     def turn_view(self, i, where):
-        """The arrows of the cube: the view turned by 90 degrees and snapped to the nearest face, edge or corner."""
-        right, up, fwd = self._cam_rot(self.cams[i])
-        n = -np.asarray(fwd, np.float64)             # towards the eye
+        """The arrows of the cube, counted from the game's zero (yaw 0 = looking along +Z, pitch 0 = level):
+        left / right - the next of 0 / 90 / 180 / 270 degrees round the vertical; up / down - the next of
+        -90 / -45 / 0 / 45 / 90. "home" - the view as a freshly opened level has it. Every press is undone by the opposite arrow."""
+        cam = self.cams[i]
+        if where == "home":
+            self.reset_view(i)
+            return
+
+        def step(v, unit, d):
+            x = v / unit
+            return (math.floor(x + 0.01) + 1 if d > 0 else math.ceil(x - 0.01) - 1) * unit
         if where in ("left", "right"):
-            if abs(n[1]) > 0.999:                    # straight from above or below: the picture turns instead
-                cam = self.cams[i]
-                cam.yaw += math.pi / 2 * (1 if where == "right" else -1)
-                self.update()
-                return
-            ang = math.pi / 2 * (-1 if where == "right" else 1)     # the eye goes to the right: the right face
-            c, s_ = math.cos(ang), math.sin(ang)
-            n = np.array([c * n[0] + s_ * n[2], n[1], -s_ * n[0] + c * n[2]])
+            self._set_turn(i, step(cam.yaw, math.pi / 2, 1 if where == "right" else -1), cam.pitch)
         else:
-            ax = np.asarray(right, np.float64)
-            ax /= np.linalg.norm(ax) or 1
-            ang = math.pi / 2 * (1 if where == "up" else -1)
-            n0 = n
-            n = n * math.cos(ang) + np.cross(ax, n) * math.sin(ang) + ax * np.dot(ax, n) * (1 - math.cos(ang))
-            h0, h1 = n0 * [1, 0, 1], n * [1, 0, 1]
-            if abs(n0[1]) < 0.999 and float(h0 @ h1) < 0:     # over the top (or under): it stops there
-                n = np.array([0.0, 1.0 if where == "up" else -1.0, 0.0])
-                if float(n0[1]) * n[1] > 0.999:
-                    n = n0
-        best, bd = None, -2.0
-        for x in (-1, 0, 1):
-            for y in (-1, 0, 1):
-                for z in (-1, 0, 1):
-                    if x == y == z == 0:
-                        continue
-                    d = np.array([x, y, z], np.float64)
-                    d /= np.linalg.norm(d)
-                    if float(d @ n) > bd:
-                        best, bd = (x, y, z), float(d @ n)
-        face = next((lab for key, (lab, _y, _p) in CUBE_FACES.items() if key == best), None)
-        if bd > 0.97:
-            self.view_dir(i, best, face)
-        else:
-            self.view_dir(i, n)
+            p = step(cam.pitch, math.pi / 4, 1 if where == "up" else -1)
+            self._set_turn(i, cam.yaw, max(-math.pi / 2, min(math.pi / 2, p)))
 
     def _paint_gizmo(self, qp, i):
         I = self.instance()

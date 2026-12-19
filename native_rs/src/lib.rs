@@ -3,8 +3,11 @@
 
 #![allow(clippy::too_many_arguments, clippy::large_enum_variant, clippy::type_complexity)]
 
+mod bvh;
+mod foura;
 mod geo;
 mod grass;
+mod near;
 mod particles;
 mod rng;
 
@@ -176,11 +179,140 @@ impl Geo {
     }
 }
 
+/// Shadow rays of the lighting compiler (suu/core/shadow_scene.py): faces with how much light passes each.
+#[pyclass]
+struct Shadow {
+    b: bvh::Bvh,
+}
+
+#[pymethods]
+impl Shadow {
+    /// corners (n, 9) a b c, pass (n,): 0 opaque .. 1 clear
+    #[new]
+    fn new(corners: PyReadonlyArray2<'_, f32>, pass: PyReadonlyArray1<'_, f32>) -> PyResult<Self> {
+        let (v, p) = (corners.as_slice()?, pass.as_slice()?);
+        if v.len() != p.len() * 9 {
+            return Err(pyo3::exceptions::PyValueError::new_err("faces: shapes differ"));
+        }
+        Ok(Shadow { b: bvh::Bvh::new(v, p) })
+    }
+
+    /// (origins (n, 3), directions (n, 3), tmax (n,)) -> how much light passes (n,), t in units of |direction|
+    fn transmit<'py>(
+        &self, py: Python<'py>, o: PyReadonlyArray2<'py, f32>, d: PyReadonlyArray2<'py, f32>,
+        tmax: PyReadonlyArray1<'py, f32>,
+    ) -> PyResult<Bound<'py, PyArray1<f32>>> {
+        let (o, d, tm) = (o.as_slice()?, d.as_slice()?, tmax.as_slice()?);
+        if o.len() != tm.len() * 3 || d.len() != tm.len() * 3 {
+            return Err(pyo3::exceptions::PyValueError::new_err("rays: shapes differ"));
+        }
+        let r = py.allow_threads(|| self.b.transmit_many(o, d, tm));
+        Ok(r.into_pyarray(py))
+    }
+
+    /// (nodes (n, 8) u32: lo xyz, hi xyz as f32 bits, idx, n; faces (m, 10) f32) for the GPU
+    fn arrays<'py>(&self, py: Python<'py>) -> (Bound<'py, PyArray2<u32>>, Bound<'py, PyArray2<f32>>) {
+        let (n, t) = self.b.raw();
+        let (nn, nt) = (n.len() / 8, t.len() / 10);
+        (
+            numpy::ndarray::Array2::from_shape_vec((nn, 8), n)
+                .unwrap()
+                .into_pyarray(py),
+            numpy::ndarray::Array2::from_shape_vec((nt, 10), t)
+                .unwrap()
+                .into_pyarray(py),
+        )
+    }
+
+    /// (boxes entered, faces tested) over these rays - to see how good the tree is
+    fn stats(
+        &self, o: PyReadonlyArray2<'_, f32>, d: PyReadonlyArray2<'_, f32>, tmax: PyReadonlyArray1<'_, f32>,
+    ) -> PyResult<(u64, u64)> {
+        let st = self.b.stats(o.as_slice()?, d.as_slice()?, tmax.as_slice()?);
+        Ok((st[0], st[1]))
+    }
+
+    /// LightPoint for points P, normals N (n, 3): (n, 5) r g b sun hemi, not halved. what: 1 lamps, 2 sun, 4 sky.
+    #[allow(clippy::too_many_arguments)]
+    fn light_points<'py>(
+        &self, py: Python<'py>, p: PyReadonlyArray2<'py, f32>, n: PyReadonlyArray2<'py, f32>,
+        hemi: PyReadonlyArray2<'py, f32>, hemi_energy: f32, sun: PyReadonlyArray2<'py, f32>, sun_energy: f32,
+        lamp_pos: PyReadonlyArray2<'py, f32>, lamp_color: PyReadonlyArray2<'py, f32>,
+        lamp_par: PyReadonlyArray2<'py, f32>, what: u32, lift: f32,
+    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let (p, n) = (p.as_slice()?, n.as_slice()?);
+        if p.len() != n.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err("points: shapes differ"));
+        }
+        let l = bvh::Lights {
+            hemi: hemi.as_slice()?,
+            hemi_energy,
+            sun: sun.as_slice()?,
+            sun_energy,
+            lamp_pos: lamp_pos.as_slice()?,
+            lamp_color: lamp_color.as_slice()?,
+            lamp_par: lamp_par.as_slice()?,
+        };
+        let r = py.allow_threads(|| self.b.light_points(p, n, &l, what, lift));
+        let flat: Vec<f32> = r.into_iter().flatten().collect();
+        Ok(numpy::ndarray::Array2::from_shape_vec((p.len() / 3, 5), flat)
+            .unwrap()
+            .into_pyarray(py))
+    }
+}
+
+/// Nearest original points (suu/core/static_carry.py): pos, nor (n, 3), cell size
+#[pyclass]
+struct Near {
+    n: near::Near,
+}
+
+#[pymethods]
+impl Near {
+    #[new]
+    fn new(pos: PyReadonlyArray2<'_, f32>, nor: PyReadonlyArray2<'_, f32>, cell: f32) -> PyResult<Self> {
+        Ok(Near {
+            n: near::Near::new(pos.as_slice()?, nor.as_slice()?, cell),
+        })
+    }
+
+    /// query points P, normals N (n, 3), min normal dot -> index (n,) of the nearest point, -1 for none
+    fn find<'py>(
+        &self, py: Python<'py>, p: PyReadonlyArray2<'py, f32>, n: PyReadonlyArray2<'py, f32>, min_dot: f32,
+    ) -> PyResult<Bound<'py, PyArray1<i32>>> {
+        let (p, n) = (p.as_slice()?, n.as_slice()?);
+        let r = py.allow_threads(|| self.n.find(p, n, min_dot));
+        Ok(r.into_pyarray(py))
+    }
+}
+
+/// 4A (Metro) archives: a QuickLZ-3 block chain -> `size` bytes
+#[pyfunction]
+fn quicklz<'py>(py: Python<'py>, src: &[u8], size: usize) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
+    let r = py
+        .allow_threads(|| foura::quicklz(src, size))
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    Ok(pyo3::types::PyBytes::new(py, &r))
+}
+
+/// 4A Redux archives: a chain of LZ4 blocks with a shared history -> `size` bytes
+#[pyfunction]
+fn lz4_chain<'py>(py: Python<'py>, src: &[u8], size: usize) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
+    let r = py
+        .allow_threads(|| foura::lz4_chain(src, size))
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    Ok(pyo3::types::PyBytes::new(py, &r))
+}
+
 #[pymodule]
 fn suu_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(grass_place, m)?)?;
     m.add_class::<Effect>()?;
     m.add_class::<Geo>()?;
-    m.add("VERSION", 2)?;
+    m.add_class::<Shadow>()?;
+    m.add_class::<Near>()?;
+    m.add_function(wrap_pyfunction!(quicklz, m)?)?;
+    m.add_function(wrap_pyfunction!(lz4_chain, m)?)?;
+    m.add("VERSION", 6)?;
     Ok(())
 }

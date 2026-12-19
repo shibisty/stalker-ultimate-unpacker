@@ -155,11 +155,13 @@ def alife_object(r):
             r.u32()
         if v < 4:
             r.u16()
+        r.extra.setdefault("graph_at", r.p)     # game vertex, distance (a stalker's come after its trader part)
         r.u16()
         r.f()
     if v >= 4:
         r.u32()
     if v >= 8:
+        r.extra.setdefault("node_at", r.p)
         r.u32()
     if 22 < v <= 79:
         r.u16()
@@ -431,18 +433,21 @@ def trader_abstract(r):
         if 75 < v < 98:
             r.s32()
         elif v >= 98:
+            r.extra["spec_char_at"] = r.p           # the specific character (its visual, name, community)
             r.sz()
         if v > 77:
             r.u32()
         if 81 < v < 96:
             r.s32()
         elif v > 95:
+            r.extra["profile_at"] = r.p
             r.sz()
         if v > 85:
             r.s32()
         if v > 86:
             r.s32(), r.s32()
         if v > 104:
+            r.extra["char_name_at"] = r.p
             r.sz()
     if v > 124:
         r.u8(), r.u8()
@@ -940,3 +945,19 @@ def ini_value(t, x):
         return str(x - (1 << 32) if x >= 1 << 31 else x)
     return str(x)
 
+
+
+def partial_extra(b, p, end, section=""):
+    """the extra fields (offsets) of a packet no class reads to the end: those of the class that reads furthest
+    (a stalker of SoC's all.spawn stops 3 bytes short in its script tail) -> dict"""
+    head, v, q, qe = header(b, p, end)
+    best, ex = -1, {}
+    for _name, fn in CLASSES:
+        r = R(b, q, qe, v)
+        try:
+            fn(r)
+        except (Fail, struct.error, ValueError, IndexError):
+            pass
+        if r.p > best:
+            best, ex = r.p, r.extra
+    return ex

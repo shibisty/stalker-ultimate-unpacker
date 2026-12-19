@@ -201,9 +201,26 @@ class ExportDialog(QDialog):
         if zedits:
             from ..core import spawner, zones
 
+            placed_names = {I["placed"]["name"] for I in self.placed}
+
+            def here(obj, I):
+                """the packet is this scene object, not one of the same name on another level (all.spawn holds every
+                level's objects, and names such as light_alarm_glass_0002 repeat between levels)"""
+                if obj["name"] in placed_names:
+                    return True
+                o = I.get("obj") or {}
+                known = [p for p in [o.get("pos"), *o.get("saved", [])] if p is not None]
+                if I.get("matrix") is not None:
+                    from .glview import decompose
+                    known.append(tuple(map(float, decompose(I["matrix"])[0])))
+                pos = obj.get("pos")
+                if pos is None or not known:
+                    return False
+                return any(max(abs(x - y) for x, y in zip(pos, k)) < 0.01 for k in known)
+
             def fn(obj, pk):
                 I = zedits.get(obj["name"])
-                if I is None:
+                if I is None or not here(obj, I):
                     return None
                 ze = I.get("zone_edit")
                 if ze:
@@ -345,5 +362,11 @@ class ExportDialog(QDialog):
                 I["obj"].setdefault("saved", []).append(tuple(map(float, decompose(I["matrix"])[0])))
         if self.settings:
             self.settings.setValue("export_dir", d)
+        # the program reads the game through its file tree: the files just written (and the ones taken back) have
+        # to be listed again there, and what it had read of them dropped - else it shows the level as it was
+        par = self.parent()
+        if par is not None and hasattr(par, "_refresh_written"):
+            vpaths = [self.root + rel for rel in list(files) + list(removed)]   # the same files by the tree's path
+            par._refresh_written([w[2:] if w.startswith("− ") else w for w in written], vpaths)
         QMessageBox.information(self, tr("exp.title"), tr("exp.done", files="\n".join(written)))
         self.accept()

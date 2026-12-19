@@ -1,6 +1,8 @@
 """light.part <-> level chunk 6 (the run-time lamps) and the lamps xrLC bakes into the static light."""
 import struct
 
+import numpy as np
+
 
 from conftest import game_ref
 from suu.core import decompile_parts as dp
@@ -130,11 +132,16 @@ def test_new_lamp_from_part_alone():
     assert struct.unpack_from("<f", out[2], 80)[0] == 6.0
 
 
-def test_bake_lamps_once():
+def test_twin_lamps_bake_twice():
+    """the original levels' lamps went to xrLC twice (two records each): they bake with twice the colour, whether
+    the part has them as one object with suu_twins or as two objects (an older decompile)"""
+    single = xrlc.scene_lamps(decompile(SUN + A + B)[0])
     for part in (decompile(DOUBLED)[0], old_style_part()):
         lamps = xrlc.scene_lamps(part)
         assert len(lamps) == 2
         assert {tuple(lp["pos"]) for lp in lamps} == {(1.0, 2.0, 3.0), (-5.0, 0.0, 7.0)}
+        for lp, l1 in zip(sorted(lamps, key=lambda x: tuple(x["pos"])), sorted(single, key=lambda x: tuple(x["pos"]))):
+            assert np.allclose(lp["color"], 2 * l1["color"])
 
 
 def test_escape_chunk6():
@@ -146,6 +153,7 @@ def test_escape_chunk6():
     keys = lambda c: sorted(dp.lamp_key(r, 3) for r in records(c))  # noqa: E731
     assert keys(dp.lights_chunk(ch6, part)) == keys(ch6)
     assert len(xrlc.scene_lamps(part)) == 20
+    assert len(xrlc.lamps_of_records(ch6)) == 40
 
 
 def test_hanging_lamp_follows_its_light():

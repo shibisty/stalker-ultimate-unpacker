@@ -110,7 +110,10 @@ def make_packet(buf, obj, section, name, pos, ang, spawn_id=None, visual=None, r
     try:
         _c, _vals, _sh, ex = ss.classify(buf, obj["start"], obj["end"], obj["section"])
     except (ss.Fail, struct.error):
-        ex = {}
+        try:
+            ex = ss.partial_extra(buf, obj["start"], obj["end"], obj["section"])
+        except (ss.Fail, struct.error, ValueError):
+            ex = {}
     edits = []                                   # (offset in state, old length, new bytes)
     if visual is not None and "visual_at" in ex:
         o = ex["visual_at"] - st
@@ -125,7 +128,10 @@ def make_packet(buf, obj, section, name, pos, ang, spawn_id=None, visual=None, r
             edits.append((ex[k] - st, 4, b"\xff\xff\xff\xff"))
     if refs is not None and len(state) >= 14 and spawn.state_refs(buf, obj) is not None:
         g, d, n = refs
-        edits += [(0, 2, struct.pack("<H", g)), (2, 4, struct.pack("<f", d)), (10, 4, struct.pack("<I", n))]
+        # where the class put them (a stalker's trader part comes first), else the start of the state
+        go = ex["graph_at"] - st if "graph_at" in ex else 0
+        no = ex["node_at"] - st if "node_at" in ex else 10
+        edits += [(go, 2, struct.pack("<H", g)), (go + 2, 4, struct.pack("<f", d)), (no, 4, struct.pack("<I", n))]
     for o, n, new in sorted(edits, key=lambda e: -e[0]):
         state[o:o + n] = new
     head = bytearray(buf[h["after_names"]:h["size"]])

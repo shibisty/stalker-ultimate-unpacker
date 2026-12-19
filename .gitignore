@@ -66,3 +66,6 @@ native_rs/target/
 # профиль пользователя и сейвы (suu/core/workspace.py)
 unpacker.ini
 saves/
+
+# рабочие файлы Claude (сцены, дампы игр)
+_tmp_soc/

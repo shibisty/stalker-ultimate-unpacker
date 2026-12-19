@@ -50,43 +50,36 @@ def stats(ref, ours, kind):
 
 def test_lightmaps(built):
     c, a, b = stats(reference(), built, "lm")
-    # 2026-12-18: hemi corr 0.80 mae 0.054 bias -0.011; sun corr 0.70 mae 0.041; lamps corr 0.80
-    assert c["corr"][LM_HEMI] > 0.78
-    assert c["mae"][LM_HEMI] < 0.06
-    assert abs(c["bias"][LM_HEMI]) < 0.03
-    assert c["corr"][LM_SUN] > 0.67
-    assert abs(c["bias"][LM_SUN]) < 0.025
-    assert c["corr"][LM_RGB].min() > 0.7
-    # shadows where the original has them (6.3%), light where it has light (3.5%)
-    assert ((a[:, LM_SUN] > 0.05) & (b[:, LM_SUN] < 0.01)).mean() < 0.07
-    assert ((a[:, LM_SUN] < 0.01) & (b[:, LM_SUN] > 0.05)).mean() < 0.05
+    # 2026-12-18, xrLC's own lighting (xrlc_light; sky dome 2, sun 4x4, jitter 1):
+    # hemi corr 0.942 mae 0.029 bias -0.013; sun corr 0.836; lamps corr 0.76-0.80 (twins baked twice)
+    assert c["corr"][LM_HEMI] > 0.93
+    assert c["mae"][LM_HEMI] < 0.035
+    assert abs(c["bias"][LM_HEMI]) < 0.02
+    assert c["corr"][LM_SUN] > 0.82
+    assert abs(c["bias"][LM_SUN]) < 0.015
+    assert c["corr"][LM_RGB].min() > 0.73
+    # shadows where the original has them (3.2%), light where it has light (2.9%)
+    assert ((a[:, LM_SUN] > 0.05) & (b[:, LM_SUN] < 0.01)).mean() < 0.04
+    assert ((a[:, LM_SUN] < 0.01) & (b[:, LM_SUN] > 0.05)).mean() < 0.04
 
 
 def test_vertex_lit(built):
     c, _a, _b = stats(reference(), built, "vx")
-    # 2026-12-18: hemi corr 0.97 mae 0.050; sun corr 0.85 (props in a bunker no longer glow)
-    assert c["corr"][VX_HEMI] > 0.95
-    assert c["mae"][VX_HEMI] < 0.06
-    assert c["corr"][VX_SUN] > 0.83
+    # 2026-12-18: hemi corr 0.917 mae 0.103; sun corr 0.928. 2026-12-19 (vertex hemi x 0.5 and smoothed as
+    # AdaptiveHT does, props' vert_ambient from the original, leaf translucency): hemi corr 0.993 mae 0.020
+    assert c["corr"][VX_HEMI] > 0.98
+    assert c["mae"][VX_HEMI] < 0.03
+    assert c["corr"][VX_SUN] > 0.9
 
 
 def test_trees(built):
     c, _a, b = stats(reference(), built, "tree")
-    # 2026-12-18: hemi corr 0.79 mae 0.076 bias 0.000; sun corr 0.75 mae 0.072
-    assert c["mae"][VX_HEMI] < 0.09
-    assert c["corr"][VX_HEMI] > 0.75
-    assert abs(c["bias"][VX_HEMI]) < 0.04
-    assert c["corr"][VX_SUN] > 0.7
-    assert b[:, VX_HEMI].std() > 0.05            # shaded inside the crown, not one value for the whole tree
-
-
-def test_base_densities():
-    """the original's lightmap density per texture comes back as xrLC's shader densities (1, 0.5, 0.3, 0.1)"""
-    from suu.core import xrlc
-    lv, ge = game_ref("level", "level.geom")
-    d = xrlc.base_densities(open(lv, "rb").read(), open(ge, "rb").read(), 10.0)
-    assert len(d) > 50
-    assert d["prop\\prop_barbwire3"] < 0.15 and d["ston\\ston_floor_04"] > 0.8
+    # 2026-12-18: hemi corr 0.832 mae 0.147 (ours darker). 2026-12-19 (dome 3, translucency between a leaf's two
+    # sides): hemi corr 0.843 mae 0.063 (mean 0.423 against 0.444); sun corr 0.744
+    assert c["corr"][VX_HEMI] > 0.82
+    assert c["mae"][VX_HEMI] < 0.08
+    assert c["corr"][VX_SUN] > 0.72
+    assert b[:, VX_HEMI].std() > 0.05
 
 
 def test_bunker(built):
@@ -98,5 +91,14 @@ def test_bunker(built):
         p = ref[kind]["pos"][c["idx"]]
         m = ((p > lo) & (p < hi)).all(1)
         assert m.sum() > 50
-        assert b[m, hemi].mean() < 0.05                       # 2026-12-18: 0.006 lightmaps, 0.029 vertices
+        assert b[m, hemi].mean() < 0.05
         assert abs(b[m, :3].mean() - a[m, :3].mean()) < 0.03  # the lamps' light as much as the original's
+
+
+def test_base_densities():
+    """the original's lightmap density per texture comes back as xrLC's shader densities (1, 0.5, 0.3, 0.1)"""
+    from suu.core import xrlc
+    lv, ge = game_ref("level", "level.geom")
+    d = xrlc.base_densities(open(lv, "rb").read(), open(ge, "rb").read(), 10.0)
+    assert len(d) > 50
+    assert d["prop\\prop_barbwire3"] < 0.15 and d["ston\\ston_floor_04"] > 0.8

@@ -30,6 +30,7 @@ from .placing import PlacingMixin
 from .previews import AudioView, HexView, ImageView, ModelView, TextView, decode_text, human, kind_of
 
 PREVIEW_LIMIT = 256 * 1024 * 1024
+VIEW_TEXTURE = 1024        # Metro textures in the viewer: up to 1024 (Redux has 4096 pieces, 16 MB each)
 NODE = Qt.ItemDataRole.UserRole
 
 CARDS = [  # title, description key, badge key, id
@@ -41,6 +42,7 @@ CARDS = [  # title, description key, badge key, id
     ("S.T.A.L.K.E.R. Enhanced Edition", "game.ee", "badge.beta", "ee"),   # SoC, CS, CoP EE checked in full
     ("S.T.A.L.K.E.R. 2 (2011)", "game.s2_2011", "badge.beta", "s2_2011"),
     ("S.T.A.L.K.E.R. 2: Heart of Chornobyl", "game.s2", "badge.planned", "s2"),
+    ("Metro 2033 / Metro 2033 Redux", "game.metro", "badge.beta", "metro"),      # 4A Engine: content.vfi / .vfx
     ("@game.any_title", "game.any", "", "any"),
 ]
 
@@ -1041,6 +1043,8 @@ class MainWindow(PlacingMixin, QMainWindow):
                 return self._load_sdk_level(node, stage)
         if gl and node.name.lower() == "level" and node.parent is not None:
             node.parent.ensure_listed()
+            if "level.geom_pc" in (node.parent.children or {}):     # Metro (4A Engine)
+                return self._load_metro_level(node, stage)
             head = node.read_head(16)
             if len(head) >= 8 and int.from_bytes(head[:4], "little") & 0x7FFFFFFF < 64:
                 return self._load_level(node, stage)
@@ -1061,6 +1065,22 @@ class MainWindow(PlacingMixin, QMainWindow):
                 return {"kind": "text", "text": ogsr.fog_vol_text(data), "enc": tr("prop.decoded")}
             except Exception as e:  # noqa: BLE001
                 return {"kind": "hex", "data": data, "note": str(e)}
+        from ..core import foura_tex
+        if foura_tex.PIECE_RE.search(node.name) and node.parent is not None:   # a Metro texture: its pieces as one DDS
+            base = node.name.rsplit(".", 1)[0]
+            node.parent.ensure_listed()
+            kids = node.parent.children or {}
+
+            def piece(rel):
+                c = kids.get(rel.lower())
+                return c.read() if c is not None and not c.is_dir else None
+            try:
+                dds_ = foura_tex.texture_dds(piece, base)
+                if dds_:
+                    img, info = ImageView.decode(dds_, base + ".dds")
+                    return {"kind": "image", "img": img, "info": info}
+            except Exception as e:  # noqa: BLE001
+                return {"kind": "hex", "data": data, "note": str(e)}
         kind = kind_of(node.name, data[:4096])
         if kind == "image":
             try:
@@ -1071,7 +1091,8 @@ class MainWindow(PlacingMixin, QMainWindow):
         if kind == "model":
             try:
                 m = self._parse_model(node, data)
-                res = self._resolver(node, [m["tex_base"]] if m.get("tex_base") else ())
+                res = (self._metro_resolver(node) if m.get("metro_root") else
+                       self._resolver(node, [m["tex_base"]] if m.get("tex_base") else ()))
                 prep = GLView.prepare_scene(m["meshes"]) if gl else None
                 return {"kind": "model", "m": m, "res": res, "prep": prep}
             except Exception as e:  # noqa: BLE001
@@ -1089,9 +1110,45 @@ class MainWindow(PlacingMixin, QMainWindow):
             return n.read() if n is not None and not n.is_dir else None
         return read
 
+    def _metro_root(self, node):
+        """".../content/" of a Metro file, or None when it is not one"""
+        game = (getattr(self.vfs, "game", None) or ("",))[0] if self.vfs is not None else ""
+        low = node.path.lower()
+        i = low.rfind("content/")
+        if not str(game).startswith("metro") or i < 0:
+            return None
+        return node.path[:i + len("content/")]
+
+    def _parse_metro_model(self, node, data, root):
+        from ..core import foura_model
+        vfs = self.vfs
+
+        def read(rel):
+            f = vfs.find(root + "meshes/" + rel)
+            return f.read() if f is not None and not f.is_dir else None
+        low = node.path.lower()
+        i = low.rfind("meshes/")
+        self_rel = node.path[i + 7:].rsplit(".", 1)[0] if i >= 0 else None
+        if low.endswith(".mesh"):
+            c9 = next((d for c, d in foura_model.chunk_list(data) if c == 9), None)
+            d = {"parts": foura_model.parse_meshes(c9) if c9 is not None else [], "bones": None, "missing": [],
+                 "skeleton_name": "", "mesh_names": [], "presets": []}
+        else:
+            d = foura_model.read_model(data, read, self_rel)
+        meshes = foura_model.viewer_meshes(d["parts"])
+        if not meshes:
+            raise ValueError(tr("view.no_mesh") + (f" ({', '.join(d['missing'][:3])})" if d["missing"] else ""))
+        typ = "skinned" if d.get("bones") and any("bones" in p for p in d["parts"]) else "static"
+        return {"format": "4A model (Metro)", "type": typ, "meshes": meshes, "bones": [b["name"] for b in d.get("bones") or []],
+                "motion_refs": [], "verts": sum(len(m["pos"]) for m in meshes), "tris": sum(len(m["idx"]) for m in meshes),
+                "metro": d, "metro_root": root}
+
     def _parse_model(self, node, data):
         from ..core import ogf
         low = node.name.lower()
+        root = self._metro_root(node) if low.endswith((".model", ".mesh")) else None
+        if root is not None:
+            return self._parse_metro_model(node, data, root)
         if low.endswith((".model", ".skinned_model")):
             from ..core import xr2
             m = xr2.build_model(data, node.path, self._xr2_reader())
@@ -1189,6 +1246,93 @@ class MainWindow(PlacingMixin, QMainWindow):
         # every texture of the level asked for now: a solid 7z cuts them out while the geometry goes to the card
         res.prefetch(sorted({t for c in r["prep"]["cpu"] for t in c["tex"] if t}))
         return {"kind": "level", "r": r, "res": res, "terrain": terrain, "grass": grass, "node": node}
+
+    def _metro_resolver(self, node):
+        """Textures of a Metro level: textures/<name>.512/.1024/.2048/.4096 pieces as one DDS; the level's own
+        lightmap (level.lmap_pc) under foura_level.LMAP_NAME."""
+        from ..core import foura_level, foura_tex
+        vfs = self.vfs
+        root = self._metro_root(node) or ""                    # ".../content/"
+        kids = (node.parent.children or {}) if node.parent is not None else {}
+        cache = {}
+
+        def read(rel):
+            f = vfs.find(rel)
+            return f.read() if f is not None and not f.is_dir else None
+
+        def get(name):
+            if name == foura_level.LMAP_NAME.lower():
+                if "lm" not in cache:
+                    lm = kids.get("level.lmap_pc")
+                    cache["lm"] = foura_level.lightmap_dds(lm.read()) if lm is not None else None
+                return cache["lm"]
+            n_ = name.replace("\\", "/").lower()
+            if "aliases" not in cache:
+                cache["aliases"] = foura_tex.texture_aliases(read(root + "scripts/texture_aliases.bin"))
+            for t_ in (n_, cache["aliases"].get(n_)):
+                if not t_:
+                    continue
+                try:
+                    d_ = foura_tex.texture_dds(read, root + "textures/" + t_, VIEW_TEXTURE)
+                except ValueError:
+                    d_ = None
+                if d_ is not None:
+                    return d_
+            return None
+
+        def node_of(name, ext=None):
+            return vfs.find(root + "textures/" + name.replace("\\", "/").lower() + ".512")
+        get.node = node_of
+        get.prefetch = lambda names: None
+        return get
+
+    def _load_metro_level(self, node, stage):
+        """A Metro level: geometry by shader, the baked light of level.lmap_pc, textures from their pieces."""
+        from ..core import foura_level
+        kids = node.parent.children or {}
+        stage(0, 3, tr("load.reading", name="level"))
+        data = node.read()
+        stage(1, 3, tr("load.reading", name="level.geom_pc"))
+        geom = kids["level.geom_pc"].read()
+        stage(2, 3, tr("load.geometry"))
+        r = foura_level.parse(data, geom)
+        lb = kids.get("level.bin")
+        r["metro_objects"] = None
+        if lb is not None:                              # the level's objects: props, doors, wagons, people
+            from ..core import foura_model, foura_objects
+            root = self._metro_root(node) or ""
+            vfs, cache = self.vfs, {}
+
+            def read(rel):
+                f = vfs.find(root + "meshes/" + rel)
+                return f.read() if f is not None and not f.is_dir else None
+
+            def model_of(f):
+                if f not in cache:
+                    u = read(f + ".model")
+                    try:
+                        cache[f] = foura_model.read_model(u, read, f) if u else None
+                    except Exception:  # noqa: BLE001 - an unreadable model is left out
+                        cache[f] = None
+                return cache[f]
+            try:
+                note, ents = foura_objects.entities(lb.read())
+                pl = next((e for e in ents if e["cls"] == "PLAYER" and e.get("pose")), None)
+                if pl is not None:                      # the camera starts where the player does
+                    r["metro_start"] = (pl["pose"][12:15], pl["pose"][8:11])
+                placed = foura_objects.place(ents, model_of, foura_objects.attach_matrix)
+                om, models, missing = foura_objects.object_meshes(placed, model_of)
+                r["meshes"] += om
+                r["metro_objects"] = {"note": note, "entities": len(ents), "placed": len(placed), "models": len(models),
+                                      "missing": len(missing)}
+            except Exception as e:  # noqa: BLE001 - the level is shown without its objects
+                r["metro_objects"] = {"error": str(e)}
+        r["spawn"] = None
+        r["particles"] = None
+        r["sky"] = []
+        r["prep"] = GLView.prepare_scene(r["meshes"], r.get("instances"))
+        r["prep"]["start"] = r.get("metro_start")
+        return {"kind": "level", "r": r, "res": self._metro_resolver(node), "terrain": "", "grass": None, "node": node}
 
     SPAWN_MODELS, SPAWN_TRIS = 800, 2_500_000
     MARKER = (np.array([[x, y, z] for x in (-.25, .25) for y in (0, .5) for z in (-.25, .25)], np.float32),
@@ -1644,6 +1788,13 @@ class MainWindow(PlacingMixin, QMainWindow):
                 note += "\n" + tr("prop.missing") + f": {len(rep['missing'])}"
             if rep.get("ai") and rep["ai"].get("cells"):
                 note += "\n" + tr("ge.ai_done", c=rep["ai"]["cells"], m=rep["ai"]["made"], u=rep["ai"].get("unchanged", 0))
+            tm, q = rep.get("timing") or {}, rep.get("quality") or {}
+            if tm:
+                note += "\n" + tr("xb.timing", t=tm.get("total", 0), lm=tm.get("lightmaps", 0), mu=tm.get("props", 0),
+                                   j=q.get("lm_jitter", "?"), h=q.get("hemi_quality", "?"), s=q.get("sun_quality", "?"),
+                                   r=q.get("rays", "?"), n=q.get("threads", "?"))
+                if q.get("rays") == "python":
+                    note += "\n" + tr("xb.slow_rays")
             lm = rep.get("lightmaps") or {}
             if lm.get("pages") or rep.get("implicit_visuals"):
                 note += "\n" + tr("xb.lm_report", pages=lm.get("pages", 0), charts=lm.get("charts", 0),
@@ -1664,11 +1815,14 @@ class MainWindow(PlacingMixin, QMainWindow):
             d = QFileDialog.getExistingDirectory(self, tr("exp.target"))
             if not d:
                 return
+            out_paths = []
             for rel, data in files.items():
                 p = os.path.join(d, *rel.split("/"))
                 os.makedirs(os.path.dirname(p), exist_ok=True)
                 with open(p, "wb") as f:
                     f.write(data)
+                out_paths.append(p)
+            self._refresh_written(out_paths)
             QMessageBox.information(self, tr("xb.action"), note + "\n\n" + d)
         read_base = None
         if twin0 is not None:
@@ -2317,8 +2471,13 @@ class MainWindow(PlacingMixin, QMainWindow):
                     return
         self._after_game = None
         self._carry_state = self.v_gl.view_state()
-        if not self._reveal(twin.path):          # in the tree: choosing it shows it; else straight away
-            self._preview(twin)
+        # always loaded again, from the tree as it is now: the item may already be the selected one (then choosing
+        # it changes nothing), and a build may have just written the files (the node is looked up afresh)
+        fresh = self.vfs.find(twin.path) if self.vfs is not None else None
+        fresh = fresh if fresh is not None and not fresh.is_dir else twin
+        self._reveal(fresh.path)
+        self._sel_timer.stop()                   # the selection change (if any) does not load it a second time
+        self._preview(fresh)
 
     def _decompile_level(self, node=None, open_after=False):
         """Compiled level -> SDK scene in rawdata next to gamedata (or a folder the user picks). open_after: then
@@ -2418,7 +2577,79 @@ class MainWindow(PlacingMixin, QMainWindow):
                 self._source_switch(cur, "compiled")
         self._run_bg(lambda: decompile.decompile(read, level_dir, out, prog), done)
 
-    def _rescan_disk(self, path):
+    def _metro_to_xray(self, node):
+        """A Metro level into a S.T.A.L.K.E.R. game: scene in rawdata, build, AI grid, graph (metro_scene.to_game)."""
+        from ..core import metro_scene
+        from .metro_dialog import MetroToXRayDialog
+        root = self._metro_root(node)
+        if not root:
+            return
+        level_dir = node.path[len(root):].rsplit("/", 1)[0]
+        dlg = MetroToXRayDialog(self, level_dir.rsplit("/", 1)[-1], self.settings)
+        if not dlg.exec():
+            return
+        o = dlg.values()
+        vfs = self.vfs
+
+        def read(rel):
+            n = vfs.find(root + rel.replace("\\", "/"))
+            return n.read() if n is not None and not n.is_dir else None
+
+        def original(rel):
+            n = vfs.find(root + rel.replace("\\", "/"))
+            arc = getattr(n, "archive", None) if n is not None else None
+            return arc.read_original(rel) if hasattr(arc, "read_original") else None
+        pd = QProgressDialog(tr("mx.running"), None, 0, 500, self)
+        pd.setWindowTitle(tr("mx.title"))
+        pd.setWindowModality(Qt.WindowModality.WindowModal)
+        pd.setMinimumDuration(0)
+        pd.setAutoClose(False)
+        pd.setAutoReset(False)
+        pd.show()
+        state = {"t0": time.monotonic()}
+
+        def prog(i, n, what):
+            state["p"] = (i, n, what)
+
+        def tick():
+            if "p" in state:
+                i, n, what = state["p"]
+                pd.setMaximum(n * 100)
+                pd.setValue(int(min(i, n) * 100))
+                secs = int(time.monotonic() - state["t0"])
+                pd.setLabelText(tr("mx.running") + "\n" + tr("mx.step_" + what) + f"  ·  {secs // 60}:{secs % 60:02d}")
+        timer = QTimer(self)
+        timer.timeout.connect(tick)
+        timer.start(200)
+
+        def done(r):
+            timer.stop()
+            pd.close()
+            if isinstance(r, Exception):
+                QMessageBox.warning(self, tr("mx.title"), tr("mx.failed", e=r))
+                return
+            g, a, sc = r["graph"], r["ai"], r["scene"]
+            lc = tr("mx.ticket", name=o["name"]) if g.get("ticket") else tr("mx.no_ticket", why=g.get("ticket_error", "-"))
+            QMessageBox.information(self, tr("mx.title"), tr(
+                "mx.done", name=o["name"], game=r["target"].upper(), gd=r["gamedata"], obj=sc["static_objects"],
+                mu=sc["mu_placed"], lamps=sc.get("lamps", 0), tex=sc["textures"], nodes=a["nodes"],
+                gp=g["graph_points"], lid=g["level_id"], secs=int(time.monotonic() - state["t0"]), lc=lc,
+                items=(g.get("items") or {}).get("items", 0), npc=(g.get("npc") or {}).get("npc", 0),
+                mon=(g.get("items") or {}).get("monsters", 0)))
+        self._run_bg(lambda: metro_scene.to_game(read, level_dir, o["name"], o["folder"], o["target"], o["release"],
+                                                 prog, original), done)
+
+    def _refresh_written(self, paths, vpaths=()):
+        """Files written or deleted on disk by an export or a build: the file tree takes them in (VFS.refresh: a
+        loose file now wins over the archive's copy, a deleted one goes back to it) and what was read before is
+        dropped (the preview cache: parsed levels, models, textures), so going back to the level shows what is on
+        disk now. The views' textures and lightmaps go with every scene they load."""
+        if self.vfs is not None:
+            self.vfs.refresh(paths)
+            self.vfs.relist(vpaths)              # by the tree's own paths: does not depend on how the disk path is spelt
+        self._info_cache.clear()
+
+    def _rescan_disk(self, path, sync_tree=True):
         """New files on disk (a decompiled scene): the folders up to them listed again."""
         if not self.vfs:
             return
@@ -2432,7 +2663,7 @@ class MainWindow(PlacingMixin, QMainWindow):
                 for c in list((n.children or {}).values()):
                     walk(c)
         walk(self.vfs.root)
-        if self._search_mode:
+        if self._search_mode or not sync_tree:
             return
         # the tree: items of the rescanned folders are made again (collapsed), new top folders added
 
@@ -2548,9 +2779,23 @@ class MainWindow(PlacingMixin, QMainWindow):
         if kind == "level":
             self._sdk_ctx = None
             rows = self._show_level(res)
-            self._source_switch(res["node"], "compiled")
+            metro = res["r"].get("metro_shaders") is not None
+            if metro:                       # Editor: the level as an X-Ray SDK scene - the way into S.T.A.L.K.E.R.
+                n_ = res["node"]
+                self.v_gl.set_source_choice("compiled", False, lambda: self._metro_to_xray(n_))
+                self.v_gl._src_btns["sdk"].setToolTip(tr("mx.editor_tip"))
+            else:
+                self._source_switch(res["node"], "compiled")
             self._restore_view(res["node"])
-            self._set_place_ctx("compiled", res["node"])
+            self._set_place_ctx(None if metro else "compiled", res["node"])     # Metro: nothing of X-Ray to place
+            if metro:
+                rows.insert(0, (tr("prop.format"), f"4A (Metro), level v{res['r']['version']}"))
+                mo = res["r"].get("metro_objects") or {}
+                if mo.get("error"):
+                    rows.append(("level.bin", mo["error"]))
+                elif mo:
+                    rows.append(("level.bin", f"{mo['entities']} objects ({mo['note']}), {mo['placed']} placed, "
+                                              f"{mo['models']} models" + (f", {mo['missing']} not read" if mo["missing"] else "")))
             return rows
         if kind == "sdklevel":
             r = res["r"]
@@ -2808,6 +3053,9 @@ class MainWindow(PlacingMixin, QMainWindow):
         n = nodes[0]
         if len(nodes) == 1 and n.name.lower() == "level" and n.parent is not None and "level.geom" in (n.parent.children or {}):
             m.addAction(tr("dc.menu"), lambda: self._decompile_level(n))
+        if len(nodes) == 1 and n.name.lower() == "level" and n.parent is not None and \
+                "level.geom_pc" in (n.parent.children or {}) and self._metro_root(n):
+            m.addAction(tr("mx.menu"), lambda: self._metro_to_xray(n))
         if len(nodes) == 1:
             if n.is_archive or (n.is_dir and n.disk):
                 m.addAction(tr("menu.open_as_root"), lambda: self.open_path(n.materialize() if n.is_archive else n.disk))

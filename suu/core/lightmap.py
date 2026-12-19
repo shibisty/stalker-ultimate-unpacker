@@ -6,8 +6,9 @@ As xrLC does it (Build: CDeflector, lm_layer, Lightmap.cpp), simplified:
 * size: the level's light_pixel_per_meter x the surface's lightmap density (shaders_xrlc.xr), scaled down as a whole
   when the level would need more than MAX_PAGES pages; one texel of border around every chart;
 * pages of PAGE x PAGE texels; all charts of one visual go to one page (its shader names that page: lmap#N);
-* each texel is lit like a vertex (light_points: the share of the sky over 16 directions, the sun with its cosine),
-  then empty texels next to charts are filled from their neighbours so filtering does not pull in black;
+* each texel is lit as xrLC's L_Direct does (xrlc_light.light_point at 1 / 4 / 9 jittered points, normal =
+  interpolated + face normal, x 0.5), texels no point reached along an edge as L_Direct_Edge does, then empty
+  texels next to charts are filled from their neighbours (ApplyBorders);
 * files, legacy layout (lmap_edit): lmap#N_1 = static light rgb (the lamps') + sun in alpha,
   lmap#N_2 = hemisphere as grey rgb + sun in alpha; plain 32-bit BGRA DDS, no mip maps."""
 import struct
@@ -236,9 +237,10 @@ def layout(groups, ppms):
     return atlas, out
 
 
-def raster(tx, C, Nc):
+def raster(tx, C, Nc, off=None):
     """Texels whose centres lie in the triangles (texel coords tx (f, 3, 2), world corners C (f, 3, 3), corner normals
-    Nc (f, 3, 3)) -> (ix, iy, world points, normals, face normals)."""
+    Nc (f, 3, 3)) -> (ix, iy, world points, normals, face normals). off (dx, dy): sample that far from the centre
+    instead (xrLC's jitter), and only inside the triangles."""
     xs, ys, ps, ns, fs = [], [], [], [], []
     fn, _a = face_normals(C)
     for i in range(len(tx)):
@@ -246,7 +248,7 @@ def raster(tx, C, Nc):
         lo = np.floor(t.min(0) - 0.5).astype(int)
         hi = np.ceil(t.max(0) + 0.5).astype(int)
         gx, gy = np.meshgrid(np.arange(lo[0], hi[0] + 1), np.arange(lo[1], hi[1] + 1))
-        cx, cy = gx.ravel() + 0.5, gy.ravel() + 0.5
+        cx, cy = gx.ravel() + 0.5 + (off[0] if off else 0.0), gy.ravel() + 0.5 + (off[1] if off else 0.0)
         a, b, c = t
         den = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
         if abs(den) < 1e-12:
@@ -254,7 +256,7 @@ def raster(tx, C, Nc):
         w0 = ((b[1] - c[1]) * (cx - c[0]) + (c[0] - b[0]) * (cy - c[1])) / den
         w1 = ((c[1] - a[1]) * (cx - c[0]) + (a[0] - c[0]) * (cy - c[1])) / den
         w2 = 1 - w0 - w1
-        e = -0.02
+        e = -0.02 if off is None else 0.0
         m = (w0 >= e) & (w1 >= e) & (w2 >= e)
         if not m.any():
             continue
@@ -270,6 +272,40 @@ def raster(tx, C, Nc):
         z = np.zeros((0, 3))
         return np.zeros(0, int), np.zeros(0, int), z, z, z
     return np.concatenate(xs), np.concatenate(ys), np.concatenate(ps), np.concatenate(ns), np.concatenate(fs)
+
+
+def edge_points(items, pg, mask, step=0.25):
+    """xrLC's L_Direct_Edge: along every edge of the page's triangles, every step texels, the first point that lands
+    in a texel not yet lit -> (ix, iy, points, face normals) for those texels"""
+    X, Y, Ps, Ns = [], [], [], []
+    for page, tx, C, Nc in items:
+        if page != pg or not len(tx):
+            continue
+        fn, _a = face_normals(C)
+        fn = fn * np.where((fn * Nc.mean(1)).sum(1, keepdims=True) < 0, -1.0, 1.0)
+        for i0, i1 in ((0, 1), (1, 2), (2, 0)):
+            a, b = tx[:, i0], tx[:, i1]
+            n = np.maximum(1, np.ceil(np.abs(b - a).max(1) / step)).astype(int)
+            rep = np.repeat(np.arange(len(tx)), n + 1)
+            t = np.concatenate([np.arange(k + 1) / k for k in n])
+            uv = a[rep] + (b - a)[rep] * t[:, None]
+            x = np.floor(uv[:, 0]).astype(int)
+            y = np.floor(uv[:, 1]).astype(int)
+            ok = (x >= 0) & (x < PAGE) & (y >= 0) & (y < PAGE)
+            ok[ok] = ~mask[y[ok], x[ok]]
+            if not ok.any():
+                continue
+            P = C[rep, i0] + (C[rep, i1] - C[rep, i0]) * t[:, None]
+            # a hair inside the face: a point right on a seam (walls not welded at a corner) would see through it
+            P = P + (C.mean(1)[rep] - P) * 0.02
+            X.append(x[ok]), Y.append(y[ok]), Ps.append(P[ok]), Ns.append(fn[rep][ok])
+    if not X:
+        z = np.zeros((0, 3))
+        return np.zeros(0, int), np.zeros(0, int), z, z
+    X, Y, P, N = np.concatenate(X), np.concatenate(Y), np.concatenate(Ps), np.concatenate(Ns)
+    _k, first = np.unique(Y * PAGE + X, return_index=True)
+    first = np.sort(first)
+    return X[first], Y[first], P[first], N[first]
 
 
 def dilate(img, mask, steps=3):
@@ -303,9 +339,13 @@ def dds_bgra(rgba):
     return head + pf + caps + np.ascontiguousarray(bgra).tobytes()
 
 
-def bake(atlas, items, light, progress=None):
+def bake(atlas, items, light, progress=None, jitter=None):
     """items: [(page, texel corners (f, 3, 2), world corners (f, 3, 3), corner normals (f, 3, 3))];
-    light(points, normals) -> (sky, sun) in 0..1. -> {page: (rgba _1, rgba _2)}"""
+    light(points, normals) -> (sky, sun[, rgb]) in 0..1. -> {page: (rgba _1, rgba _2)}
+
+    jitter 1 / 4 / 9 (xrLC's L_Direct): each texel the mean of that many points around its centre (0.4999 texel
+    out) that fall in a triangle, lit with the normal = interpolated + the face's; texels no point reached are
+    filled from their neighbours (ApplyBorders). None: one point at the centre, the face normal off 1 cm (older)."""
     out = {}
     n_pages = len(atlas.pages)
     import os
@@ -314,14 +354,28 @@ def bake(atlas, items, light, progress=None):
     for pg in range(n_pages):
         t0 = time.time()
         xs, ys, ps, ns = [], [], [], []
+        if jitter:
+            from .xrlc_light import JITTER
+            offs = [(jx * 0.4999, jy * 0.4999) for jx, jy in JITTER.get(int(jitter), JITTER[4])]
         for page, tx, C, Nc in items:
             if page != pg:
                 continue
-            x, y, p, n, fn = raster(tx, C, Nc)
-            xs.append(x)
-            ys.append(y)
-            ps.append(p + fn * 0.01)        # off the surface along the face's own normal
-            ns.append(n)
+            if not jitter:
+                x, y, p, n, fn = raster(tx, C, Nc)
+                xs.append(x)
+                ys.append(y)
+                ps.append(p + fn * 0.01)        # off the surface along the face's own normal
+                ns.append(n)
+                continue
+            for o in offs:
+                x, y, p, n, fn = raster(tx, C, Nc, o)
+                # the face's normal on the side of the vertex normals (our corner order winds the other way)
+                fn = fn * np.where((fn * n).sum(1, keepdims=True) < 0, -1.0, 1.0)
+                nn = n + fn                        # wN = normalize(bary normal) + face normal
+                xs.append(x)
+                ys.append(y)
+                ps.append(p)
+                ns.append(nn / np.maximum(np.linalg.norm(nn, axis=1, keepdims=True), 1e-12))
         img = np.zeros((PAGE, PAGE, 5), np.float32)
         mask = np.zeros((PAGE, PAGE), bool)
         if xs:
@@ -329,17 +383,40 @@ def bake(atlas, items, light, progress=None):
             ok = (x >= 0) & (x < PAGE) & (y >= 0) & (y < PAGE)
             x, y = x[ok], y[ok]
             P, N = np.concatenate(ps)[ok], np.concatenate(ns)[ok]
-            key = y * PAGE + x                       # a texel shared by two triangles: lit once
-            _k, first = np.unique(key, return_index=True)
-            if dbg:
-                print(f"page {pg}/{n_pages}: raster {time.time() - t0:.1f}s, texels {len(first)}", flush=True)
-            r_ = light(P[first], N[first], (lambda f, pg=pg: progress(pg, n_pages, f)) if progress else None)
-            sky, sun = r_[0], r_[1]
-            img[y[first], x[first], 0] = sky
-            img[y[first], x[first], 1] = sun
-            if len(r_) > 2 and r_[2] is not None:      # the lamps' static light
-                img[y[first], x[first], 2:5] = r_[2]
-            mask[y[first], x[first]] = True
+            if jitter:                               # every sample; a texel is their mean
+                key = y * PAGE + x
+                r_ = light(P, N, (lambda f, pg=pg: progress(pg, n_pages, f)) if progress else None)
+                vals = np.zeros((len(P), 5), np.float64)
+                vals[:, 0], vals[:, 1] = r_[0], r_[1]
+                if len(r_) > 2 and r_[2] is not None:
+                    vals[:, 2:5] = r_[2]
+                uk, inv = np.unique(key, return_inverse=True)
+                inv = inv.reshape(-1)
+                cnt = np.bincount(inv, minlength=len(uk)).astype(np.float64)
+                acc = np.stack([np.bincount(inv, vals[:, c], len(uk)) for c in range(5)], 1) / cnt[:, None]
+                ty, tx_ = uk // PAGE, uk % PAGE
+                img[ty, tx_] = acc
+                mask[ty, tx_] = True
+                # L_Direct_Edge: texels the samples missed (thin faces) lit at a point of an edge, the face's normal
+                ex, ey, eP, eN = edge_points(items, pg, mask)
+                if len(ex):
+                    r_ = light(eP, eN, None)
+                    img[ey, ex, 0], img[ey, ex, 1] = r_[0], r_[1]
+                    if len(r_) > 2 and r_[2] is not None:
+                        img[ey, ex, 2:5] = r_[2]
+                    mask[ey, ex] = True
+            else:
+                key = y * PAGE + x                       # a texel shared by two triangles: lit once
+                _k, first = np.unique(key, return_index=True)
+                if dbg:
+                    print(f"page {pg}/{n_pages}: raster {time.time() - t0:.1f}s, texels {len(first)}", flush=True)
+                r_ = light(P[first], N[first], (lambda f, pg=pg: progress(pg, n_pages, f)) if progress else None)
+                sky, sun = r_[0], r_[1]
+                img[y[first], x[first], 0] = sky
+                img[y[first], x[first], 1] = sun
+                if len(r_) > 2 and r_[2] is not None:      # the lamps' static light
+                    img[y[first], x[first], 2:5] = r_[2]
+                mask[y[first], x[first]] = True
         if dbg:
             print(f"page {pg}: covered {mask.mean():.3f}, boxes {atlas.pages[pg].used / PAGE / PAGE:.3f}", flush=True)
         img, _m = dilate(img, mask, 3)
