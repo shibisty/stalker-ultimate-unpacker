@@ -28,7 +28,17 @@ WEAPON_WORDS = [("ak", "wpn_ak74"), ("revolver", "wpn_pm"), ("duplet", "wpn_bm16
                 ("preved", "wpn_svd")]
 
 
+def is_monster(cls):
+    return cls in MONSTERS or str(cls).startswith("monster:")
+
+
 def section_of(cls, visual=""):
+    """a class -> the game's section, or a tuple of monster kinds (the first one all.spawn has); a plugin may name
+    them itself: "monster:dog|pseudodog" (kinds), "item:medkit" (a section)"""
+    if str(cls).startswith("monster:"):
+        return tuple(x for x in cls[8:].split("|") if x)
+    if str(cls).startswith("item:"):
+        return cls[5:]
     if cls in MONSTERS:
         return MONSTERS[cls]
     if cls not in ITEMS:
@@ -53,8 +63,8 @@ def add(allspawn, name, items, ai, ct, visuals=None, graph_pos=None):
     """allspawn bytes; items: [(cls, id, pos, model file, preset)] (pickups); ai: the level's LevelAI; ct: its cross
     table; visuals: {model file: "metro\\\\..."} of models written as OGF; graph_pos: {graph vertex: its position}.
     -> (bytes, report)"""
-    from . import spawn
-    from .spawner import all_spawn_next_id, append_all_spawn, make_packet, remove_all_spawn
+    from .. import spawn
+    from ..spawner import all_spawn_next_id, append_all_spawn, make_packet, remove_all_spawn
     visuals = visuals or {}
     prefix = f"suu_{name}_"
     objs = spawn.all_spawn(allspawn)
@@ -87,15 +97,15 @@ def add(allspawn, name, items, ai, ct, visuals=None, graph_pos=None):
         if dist > 1e6 and graph_pos is not None and gv in graph_pos:     # an island the graph points do not reach
             dist = float(np.linalg.norm(np.asarray(graph_pos[gv]) - np.asarray(pos)))
         refs = (gv, min(dist, 1000.0), int(node))
-        vis = None if sec.startswith(KEEP_VISUAL) or cls in MONSTERS else visuals.get(f)
-        nm = re.sub(r"[^0-9a-z_]+", "_", f"{prefix}{cls.lower()}_{eid}")
+        vis = None if sec.startswith(KEEP_VISUAL) or is_monster(cls) else visuals.get(f)
+        nm = re.sub(r"[^0-9a-z_]+", "_", f"{prefix}{cls.split(':')[-1].split('|')[0].lower()}_{eid}")
         try:
             pk, upd = make_packet(allspawn, t, sec, nm, tuple(pos), (0.0, 0.0, 0.0), sid + len(new), vis, refs)
         except Exception:  # noqa: BLE001 - a template the copier cannot read: that one is left out
             missing[sec] = missing.get(sec, 0) + 1
             continue
         new.append((pk, upd))
-        nmon += cls in MONSTERS
+        nmon += is_monster(cls)
     if new:
         allspawn = append_all_spawn(allspawn, new)
     return allspawn, {"items": len(new) - nmon, "monsters": nmon, "removed": len(old), "missing": missing}

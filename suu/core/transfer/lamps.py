@@ -5,14 +5,17 @@ run time are spawn objects - SoC's underground levels hold hundreds of lights_ha
 section is copied (spawner.make_packet) to each Metro lamp, without a model (CHangingLamp lights at its own place
 then), with the Metro lamp's colour, brightness and range, for R2 (R1 has the level's lamps). Bulbs close together are merged into one lamp and shadows are kept sparse: R2
 tests every light on its own each frame, and a crowd of overlapping ones flickers as the camera moves.
-Lamps of an earlier export of the level (suu_<level>_lamp_*) are removed first."""
+Lamps of an earlier export of the level (suu_<level>_lamp_*) are removed first.
+A lamp with "dir" (a unit vector) and "cone" (the full angle, radians) is a spot: flTypeSpot, the cone, the object
+turned so that its k axis (XFORM().k, CHangingLamp's light direction without a bone) goes along dir; spots are not
+merged."""
 import re
 import struct
 
 import numpy as np
 
 TEMPLATE_SECTIONS = ("lights_hanging_lamp", "hanging_lamp")
-FL_CAST_SHADOW, FL_R1, FL_R2 = 1 << 1, 1 << 2, 1 << 3
+FL_CAST_SHADOW, FL_R1, FL_R2, FL_SPOT = 1 << 1, 1 << 2, 1 << 3, 1 << 4
 SHADOW_RANGE = 4.0           # a lamp reaching this far may cast shadows (small ones do not: they cost)
 SHADOW_SPACING = 6.0         # ... and only when no other shadowed lamp is this close (R2 lights flicker in crowds)
 MERGE_RADIUS = 4.0           # Metro's lamps within this of each other (a fixture of several bulbs) become one
@@ -24,17 +27,20 @@ def merge(lamps, radius=MERGE_RADIUS):
     """lamps close together -> one lamp each group: the light-weighted centre, the colour of the brightest one,
     the brightness summed (capped at MAX_GAIN x the brightest) and the range grown by the group's size.
     R2 tests and draws each light on its own: a crowd of overlapping ones pops in and out as the camera moves."""
+    spots = [dict(lp, bulbs=1) for lp in lamps if lp.get("dir") is not None]
+    lamps = [lp for lp in lamps if lp.get("dir") is None]
     if not lamps:
-        return []
+        return spots
     P = np.array([lp["pos"] for lp in lamps], np.float64)
     B = np.array([float(lp.get("brightness", 1.0)) for lp in lamps])
+    A = np.array([str(lp.get("anim") or "") for lp in lamps], object)
     order = np.argsort(-B, kind="stable")
     used = np.zeros(len(P), bool)
     out = []
     for i in order:
         if used[i]:
             continue
-        grp = np.nonzero(~used & (np.linalg.norm(P - P[i], axis=1) < radius))[0]
+        grp = np.nonzero(~used & (np.linalg.norm(P - P[i], axis=1) < radius) & (A == A[i]))[0]   # a blinking one apart
         used[grp] = True
         w = B[grp] / max(B[grp].sum(), 1e-6)
         c = (P[grp] * w[:, None]).sum(0)
@@ -43,7 +49,14 @@ def merge(lamps, radius=MERGE_RADIUS):
                     "brightness": float(min(B[grp].sum(), MAX_GAIN * B[i])),
                     "range": float(max(float(lamps[j].get("range", 8.0)) for j in grp) + spread),
                     "bulbs": int(len(grp))})
-    return out
+    return out + spots
+
+
+def angles_of(d):
+    """a direction -> the spawn angles (x, y, z) whose Fmatrix::setXYZ (setHPB(y, x, z)) has k along it"""
+    d = np.asarray(d, np.float64)
+    d = d / (np.linalg.norm(d) or 1.0)
+    return (float(np.arcsin(np.clip(d[1], -1.0, 1.0))), float(np.arctan2(-d[0], d[2])), 0.0)
 
 
 def pick_shadows(lamps, spacing=SHADOW_SPACING):
@@ -103,7 +116,7 @@ def with_animators(lamps, lanims):
     return out
 
 
-def lamp_fields(color, brightness, rng, v, shadow, anim=""):
+def lamp_fields(color, brightness, rng, v, shadow, anim="", cone=None):
     """the bytes of the lamp's own fields (as _tail_end reads them)"""
     c = np.clip(np.asarray(color[:3], np.float64), 0, None)
     top = float(c.max()) if c.max() > 0 else 1.0
@@ -111,12 +124,13 @@ def lamp_fields(color, brightness, rng, v, shadow, anim=""):
         c, brightness = c / top, brightness * top
     r, g, b_ = (int(round(x * 255)) for x in c)
     argb = (255 << 24) | (r << 16) | (g << 8) | b_
-    flags = FL_R2 | (FL_CAST_SHADOW if shadow else 0)     # R1 lights objects from the level's own lamps already
+    flags = FL_R2 | (FL_CAST_SHADOW if shadow else 0) | (FL_SPOT if cone else 0)   # R1 has the level's own lamps
     out = (struct.pack("<If", argb, float(brightness)) + anim.encode("cp1251", "replace") + b"\0"
            + struct.pack("<fH", float(rng), flags) + b"\0\0")
     out += struct.pack("<f", 100.0)                              # health (as the game's own lamps have)
     if v > 55:
-        out += struct.pack("<3f", 0.0, 0.0, 0.0) + b"\0\0\0" + struct.pack("<f", 0.0) + b"\0" + struct.pack("<f", 0.0)
+        out += (struct.pack("<3f", 0.0, 0.0, 0.0) + b"\0\0\0" + struct.pack("<f", float(cone or 0.0)) + b"\0"
+                + struct.pack("<f", 0.0))
     if v > 96:
         out += b"\0"
     return out
@@ -124,8 +138,8 @@ def lamp_fields(color, brightness, rng, v, shadow, anim=""):
 
 def add(allspawn, level, lamps, ai, ct, graph_pos=None):
     """allspawn bytes; lamps: [{"pos", "color", "brightness", "range"}] (metro_scene.lamps_of). -> (bytes, report)"""
-    from . import spawn, spawn_schema as ss
-    from .spawner import all_spawn_next_id, append_all_spawn, header_offsets, make_packet, remove_all_spawn
+    from .. import spawn, spawn_schema as ss
+    from ..spawner import all_spawn_next_id, append_all_spawn, header_offsets, make_packet, remove_all_spawn
     prefix = f"suu_{level}_lamp_"
     objs = spawn.all_spawn(allspawn)
     old = [o["name"] for o in objs if o["name"].startswith(prefix)]
@@ -157,7 +171,8 @@ def add(allspawn, level, lamps, ai, ct, graph_pos=None):
         if dist > 1e6 and graph_pos and gv in graph_pos:
             dist = float(np.linalg.norm(np.asarray(graph_pos[gv]) - pos))
         name = re.sub(r"[^0-9a-z_]+", "_", f"{prefix}{k}")
-        pk, upd = make_packet(allspawn, tpl, tpl["section"], name, tuple(float(x) for x in pos), (0.0, 0.0, 0.0),
+        ang = angles_of(lp["dir"]) if lp.get("dir") is not None else (0.0, 0.0, 0.0)
+        pk, upd = make_packet(allspawn, tpl, tpl["section"], name, tuple(float(x) for x in pos), ang,
                               sid + len(new), "", (gv, min(dist, 1000.0), int(node)))
         h = header_offsets(pk, 0)
         st, v = h["state"], h["version"]
@@ -170,7 +185,7 @@ def add(allspawn, level, lamps, ai, ct, graph_pos=None):
         rng = lp["range"]
         shadow = shadow_of[k]
         body = lamp_fields(lp.get("color", (1, 1, 1)), float(lp.get("brightness", 1.0)), rng, v, shadow,
-                           lp.get("anim", ""))
+                           lp.get("anim", ""), lp.get("cone") if lp.get("dir") is not None else None)
         pk = bytearray(pk[:a] + body + pk[e:])
         size = struct.unpack_from("<H", pk, st - 2)[0] + len(body) - (e - a)
         struct.pack_into("<H", pk, st - 2, size)
@@ -189,8 +204,8 @@ def add_fires(allspawn, level, fires, ai, ct, graph_pos=None):
     """Metro's campfires as copies of the game's own (the first camp_fire_* of SoC, else any of those sections), at
     the fire's place. Their light comes with Metro's lamps (koster). Earlier ones (suu_<level>_fire_*) go first.
     -> (bytes, report)"""
-    from . import spawn
-    from .spawner import all_spawn_next_id, append_all_spawn, make_packet, remove_all_spawn
+    from .. import spawn
+    from ..spawner import all_spawn_next_id, append_all_spawn, make_packet, remove_all_spawn
     prefix = f"suu_{level}_fire_"
     objs = spawn.all_spawn(allspawn)
     old = [o["name"] for o in objs if o["name"].startswith(prefix)]

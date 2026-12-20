@@ -18,9 +18,11 @@ import struct
 
 import numpy as np
 
-from . import foura_level, foura_model, foura_objects, foura_tex, sdk
-from .decompile import _pick_xrlc, split_objects
-from .xform import decompose
+from . import foura_level, foura_model, foura_objects, foura_tex
+from ...core import sdk
+from ...core.decompile import _pick_xrlc, split_objects
+from ...core.transfer import POINTS_FILE, material_of, placeholder_dds
+from ...core.xform import decompose
 
 TEX_PREFIX = "metro\\"
 MAX_TEXTURE = 2048        # the biggest texture side written for the game (Redux has 4096)
@@ -36,14 +38,6 @@ STATIC_SHADERS = [(r"wallmark_blend", "effects\\wallmarkblend"), (r"aref|alpha|g
 # props were invisible, their collision there. Alpha-tested props keep the alpha of their textures.
 MU_SHADERS = [(r"aref|alpha|grate|fence|hair|leaf", "def_shaders\\def_objects_lod")]
 MU_DEFAULT = "def_shaders\\def_objects_lod"
-MATERIAL_WORDS = [("concrete", "concrete"), ("stone", "concrete"), ("stucco", "concrete"), ("brick", "bricks"),
-                  ("tile", "tile"), ("metal", "metal"), ("iron", "metal"), ("tin", "tin"), ("wood", "wood"),
-                  ("earth", "earth"), ("dirt", "earth"), ("ground", "earth"), ("snow", "earth"), ("sand", "sand"),
-                  ("grass", "grass"), ("water", "water"), ("glass", "glass"), ("cloth", "cloth"), ("flesh", "flesh"),
-                  ("plastic", "plastic"), ("rubber", "rubber"), ("asphalt", "asphalt"), ("gravel", "gravel"),
-                  ("furniture", "wood"), ("board", "wooden_board"), ("barrel", "metal"), ("trash", "metal"),
-                  ("box", "wood"), ("car", "metal"), ("bottle", "glass"), ("wheel", "metal"), ("pipe", "metal_pipe"),
-                  ("can", "tin")]
 # the game's stalker models whose skeleton, physics and animations the Metro people take (the first one found)
 TEMPLATE_STALKERS = ("actors\\neytral\\stalker_neytral_balon_1", "actors\\neytral\\stalker_neytral_1",
                      "actors\\neytral\\stalker_neytral_2", "actors\\stalker_neutral\\stalker_neutral_1",
@@ -55,7 +49,6 @@ STATIC_CLASSES = {"STATICPROP", "STATICPROP_BREAKABLE", "O_ENTITY", "O_BRKBL", "
                   "SIMPLE", "o_hlamp", "LADDER", "TORCH"}
 
 
-POINTS_FILE = "metro_points.json"     # rawdata/levels/<name>/: the start and the AI seeds
 
 
 class MetroSceneError(ValueError):
@@ -67,18 +60,6 @@ def _engine(shader, table):
         if re.search(rx, shader or "", re.I):
             return name
     return None
-
-
-def material_of(metro_mtl, names):
-    """Metro "materials\\concrete" -> a game material name of the target game"""
-    low = {n.lower(): n for n in names}
-    m = (metro_mtl or "").lower().replace("/", "\\")
-    if m in low:
-        return low[m]
-    for word, x in MATERIAL_WORDS:
-        if word in m and "materials\\" + x in low:
-            return low["materials\\" + x]
-    return low.get("materials\\concrete") or low.get("default") or (names[0] if names else "default")
 
 
 def tex_name(metro_tex):
@@ -100,7 +81,7 @@ class _Textures:
             self.uses[t] = self.uses.get(t, False) or bool(alpha)
 
     def write(self):
-        from . import dds as dds_mod
+        from ...core import dds as dds_mod
         aliases = foura_tex.texture_aliases(self.read("scripts/texture_aliases.bin"))
         for t, alpha in sorted(self.uses.items()):
             data = None
@@ -116,7 +97,7 @@ class _Textures:
             self.done[t] = data is not None
             if data is None:                           # the game stops on a texture it cannot find: a grey one
                 self.missing.add(t)
-                data, alpha = foura_tex.placeholder_dds(), True
+                data, alpha = placeholder_dds(), True
             if not alpha:
                 inf = dds_mod.info(data)
                 if "DXT5" in str(inf.get("format", "")).upper():
@@ -245,7 +226,8 @@ def convert(read, level_dir, name, out_raw, out_gamedata, game_read, progress=No
                     named = None
         lamps = lamps_of(placed, model_of, named, ents)
         # pickups (ammo, medkits, filters, weapons): their models as rigid OGF for the game's items
-        from . import metro_spawn, ogf_write
+        from ...core.transfer import items as metro_spawn
+        from ...core import ogf_write
         report["pickups"] = metro_spawn.pickups(placed)
         report["pickup_visuals"] = {}
         for _cls, _eid, _pos, f, preset in report["pickups"]:
@@ -273,7 +255,8 @@ def convert(read, level_dir, name, out_raw, out_gamedata, game_read, progress=No
                 fo_.write(data)
             report["pickup_visuals"][f] = rel.replace("/", "\\")
         # the people: Metro models on the game's stalker skeleton
-        from . import human_ogf, metro_npc
+        from ...core.transfer import human_ogf
+        from . import people as metro_npc
         report["people"] = metro_npc.people(placed, model_of)
         report["people_visuals"] = {}
         tpl = None
@@ -332,7 +315,7 @@ def convert(read, level_dir, name, out_raw, out_gamedata, game_read, progress=No
     report["light_points"] = 0 if pts is None else len(pts[0])
     if pts is not None:
         import io
-        from .xrlc import CARRY_FILE
+        from ...core.xrlc import CARRY_FILE
         bio = io.BytesIO()
         np.savez(bio, pos=pts[0].astype(np.float32), nor=pts[1].astype(np.float32), rgb=pts[2].astype(np.float32),
                  hemi=pts[3].astype(np.float32))
@@ -354,7 +337,7 @@ def convert(read, level_dir, name, out_raw, out_gamedata, game_read, progress=No
     part.w("main", "objects_count", len(scene))
     part.w("main", "version", 0)
     part.w("main", "flags", 0)
-    from . import decompile_parts as dp
+    from ...core import decompile_parts as dp
     S = sdk.part_ltx(g)
     dp._custom(S, "object_0", dp.CLS_SECTOR, "sector_0")
     S.w("object_0", "version", 0x12)
@@ -588,122 +571,6 @@ def ground_points(ents):
     return start, seeds
 
 
-def game_files(name, read_game, cform, start, seeds, game="soc", progress=None, cfg=None, pickups=(), visuals=None,
-               people=(), people_visuals=None, lamps=(), fires=(), lanims=None):
-    """After the build: the AI grid grown from the seeds over the level's collision (level.cform bytes), the level
-    added to the game graph, level.ltx. read_game(path in gamedata) -> the game's current file.
-    -> ({path in gamedata: bytes}, report)"""
-    from . import ai_build, cform as cf_mod, level_register, raycast
-    _v, cv, cfaces, _st = cf_mod.parse(cform)
-    mesh = raycast.Mesh(cv, cfaces[:, :3])
-    if not seeds:
-        raise MetroSceneError("level.bin has no points on the ground to grow the AI grid from")
-    if start is None:
-        start = seeds[0]
-    ai, arep = ai_build.build(mesh, seeds, ai_build.VERSIONS[game], progress=progress)
-    files, rrep = level_register.register(read_game, name, ai, start, game)
-    files[f"levels/{name}/level.ai"] = ai.to_bytes()
-    ct = rrep.pop("_ct", None)
-    graph_pos = rrep.pop("_graph_pos", None)
-    # the level's pickups as the game's items
-    if pickups and ct is not None:
-        from . import metro_spawn
-        a = files.get("spawns/all.spawn") or read_game("spawns/all.spawn")
-        if a is not None:
-            try:
-                a2, srep = metro_spawn.add(a, name, pickups, ai, ct, visuals, graph_pos)
-                files["spawns/all.spawn"] = a2
-                rrep["items"] = srep
-            except Exception as e:  # noqa: BLE001 - the level goes without them
-                rrep["items"] = {"error": str(e)}
-    # the way in: a ticket in the actor's inventory (drop it - the level changes; there - back)
-    from . import metro_ticket
-    try:
-        files.update(metro_ticket.files(lambda p: files.get(p) or read_game(p), name, rrep["first_vertex"],
-                                        rrep["start_node"], rrep["start_pos"], cfg))
-        rrep["ticket"] = metro_ticket.TICKET.format(name)
-    except metro_ticket.TicketError as e:
-        rrep["ticket_error"] = str(e)
-    files[f"levels/{name}/level.ltx"] = level_register.level_ltx(cv.min(0), cv.max(0))
-    # the people: stalkers with the Metro look
-    if people and ct is not None and people_visuals:
-        from . import metro_npc
-        a = files.get("spawns/all.spawn") or read_game("spawns/all.spawn")
-        rd = lambda p: files.get(p) or read_game(p)  # noqa: E731
-        root = "configs/" if rd("configs/system.ltx") is not None else "config/"
-        try:
-            a2, chars, nrep = metro_npc.add(a, name, people, people_visuals, ai, ct, graph_pos)
-            if chars:
-                stem = f"character_desc_metro_{name}"
-                files[f"{root}gameplay/{stem}.xml"] = metro_npc.characters_xml(name, chars)
-                sysl = metro_npc.patch_profiles(rd(root + "system.ltx"), stem)
-                if sysl is not None:
-                    files[root + "system.ltx"] = sysl
-                files["spawns/all.spawn"] = a2
-            rrep["npc"] = nrep
-        except Exception as e:  # noqa: BLE001 - the level goes without them
-            rrep["npc"] = {"error": str(e)}
-    # the lamps: the game's hanging lamps (R2 draws no light of the level itself)
-    if lamps and ct is not None:
-        from . import metro_lamps
-        a = files.get("spawns/all.spawn") or read_game("spawns/all.spawn")
-        if a is not None:
-            try:
-                lamps = metro_lamps.with_animators(lamps, read_game("lanims.xr") if lanims is None else lanims)
-                a2, lrep = metro_lamps.add(a, name, lamps, ai, ct, graph_pos)
-                files["spawns/all.spawn"] = a2
-                rrep["lamps"] = lrep
-            except Exception as e:  # noqa: BLE001 - the level goes without them
-                rrep["lamps"] = {"error": str(e)}
-    # the campfires: copies of the game's own (SoC zone_flame_small camp_fire_*, CS/CoP campfire)
-    if fires and ct is not None:
-        from . import metro_lamps
-        a = files.get("spawns/all.spawn") or read_game("spawns/all.spawn")
-        if a is not None:
-            try:
-                a2, frep = metro_lamps.add_fires(a, name, fires, ai, ct, graph_pos)
-                files["spawns/all.spawn"] = a2
-                rrep["fires"] = frep
-            except Exception as e:  # noqa: BLE001 - the level goes without them
-                rrep["fires"] = {"error": str(e)}
-    # underground weather: SoC's "indoor" (no sun, no sky light, dark fog), as its underground levels have
-    rd = lambda p: files.get(p) or read_game(p)  # noqa: E731
-    wf = underground_weather(rd, name)
-    if wf:
-        files.update(wf)
-        rrep["weather"] = INDOOR_WEATHER
-    return files, {"ai": arep, "graph": rrep}
-
-
-INDOOR_WEATHER = "indoor"
-
-
-def underground_weather(rd, name):
-    """game_maps_single.ltx with [<name>] weathers = indoor, when the game has that weather -> {path: bytes} or {}"""
-    root = "configs/" if rd("configs/system.ltx") is not None else "config/"
-    env = rd(root + "weathers/environment.ltx") or b""
-    has = (re.search(rb"^\s*" + INDOOR_WEATHER.encode() + rb"\s*=", env, re.M) is not None
-           or rd(f"{root}environment/weathers/{INDOOR_WEATHER}.ltx") is not None)
-    maps = rd(root + "game_maps_single.ltx")
-    if not has or maps is None:
-        return {}
-    text = maps.decode("cp1251", "replace").replace("\r\n", "\n")
-    out, skip = [], False
-    for ln in text.split("\n"):
-        st = ln.strip()
-        if st.startswith("["):
-            skip = st.split("]")[0][1:].strip().lower() == name.lower()
-            if skip:
-                continue
-        elif skip:
-            continue
-        out.append(ln)
-    while out and not out[-1].strip():
-        out.pop()
-    out += ["", f"[{name}]", f"weathers\t\t= {INDOOR_WEATHER}", ""]
-    return {root + "game_maps_single.ltx": "\r\n".join(out).encode("cp1251")}
-
-
 def metro_light_points(r, lmap, spacing=0.22, scale=CARRY_SCALE, cap=4_000_000):
     """Metro's baked light (level.lmap_pc) at points spread over the level's triangles, about one per spacing^2
     (the carry hands a texel the light of a point within static_carry.CELL) -> (pos, nor, rgb, hemi):
@@ -747,84 +614,20 @@ def metro_light_points(r, lmap, spacing=0.22, scale=CARRY_SCALE, cap=4_000_000):
     return pos, nor, np.repeat(rgb[:, None], 3, 1), hemi
 
 
+
+def to_sdk(read, level_dir, name, game_folder, target=None, progress=None, read_original=None, source=None):
+    """A Metro level -> an SDK scene of a S.T.A.L.K.E.R. game (core.transfer.to_sdk) -> report"""
+    from ...core import transfer
+
+    def conv(out_raw, out_gamedata, game_read, prog, tgt):
+        return convert(read, level_dir, name, out_raw, out_gamedata, game_read, prog, tgt, read_original)
+    return transfer.to_sdk(name, game_folder, conv, target, progress, True, source)
+
+
 def to_game(read, level_dir, name, game_folder, target=None, release=False, progress=None, read_original=None):
-    """The whole way of a Metro level into a S.T.A.L.K.E.R. game folder: the SDK scene into <game>/rawdata, the
-    textures, the level built by our xrLC, its AI grid and the game graph with the level added into its gamedata
-    (loose files that are not ours are kept as .suu_base first, export_base.Manifest). Then the game opens it with
-    `jump_to_level <name>`. read: Metro's files (path under content/); target: "soc" / "cs" / "cop" (None: the
-    game folder's own); release: the build at release quality, else draft. progress(stage, n, what, frac).
-    -> report"""
-    from . import export_base, xrlc
-    from .detect import detect_game
-    from .vfs import VFS
+    """A Metro level all the way into the game (scripts, tests) -> report"""
+    from ...core import transfer
 
-    def step(i, what, f=0.0):
-        if progress:
-            progress(i + f, 5, what)
-    v = VFS.mount(game_folder)
-    gid = detect_game(v)[0]
-    target = target or (gid if gid in ("soc", "cs", "cop") else "soc")
-    root = "gamedata/" if v.find("gamedata") is not None or not v.find("levels") else ""
-    gd = export_base.disk_gamedata(v, root) or os.path.join(game_folder, "gamedata")
-    raw = os.path.join(game_folder, "rawdata")
-
-    def current(rel):
-        p = os.path.join(gd, *rel.replace("\\", "/").split("/"))
-        if os.path.isfile(p):
-            with open(p, "rb") as f:
-                return f.read()
-        n = v.find(root + rel.replace("\\", "/"))
-        return n.read() if n is not None and not n.is_dir else None
-    step(0, "scene")
-    rep = convert(read, level_dir, name, raw, gd, current, lambda i, n, w: step(0, "scene", i / max(n, 1)), target,
-                  read_original)
-    import os as _os
-    old_env = _os.environ.get("SUU_BUILD_PARAMS")
-    if not release:
-        _os.environ["SUU_BUILD_PARAMS"] = "lm_jitter=1,hemi_quality=1,sun_quality=1"
-    try:
-        step(1, "build")
-
-        def raw_read(rel):
-            p = os.path.join(raw, *rel.split("/"))
-            if os.path.isfile(p):
-                with open(p, "rb") as f:
-                    return f.read()
-            return None
-        files, brep = xrlc.build(raw_read, current, f"levels/{name}.level", f"levels/{name}/",
-                                 lambda i, n, w: step(1, "build", 2 * i / max(n, 1)))
-    finally:
-        if old_env is None:
-            _os.environ.pop("SUU_BUILD_PARAMS", None)
-        else:
-            _os.environ["SUU_BUILD_PARAMS"] = old_env
-    step(3, "ai")
-    from . import game_config
-
-    def listdir(d):
-        n = v.find(root + d)
-        return [c.name for c in n.sorted_children()] if n is not None and n.is_dir else []
-    try:
-        cfg = game_config.load(current, listdir)
-    except Exception:  # noqa: BLE001 - the ticket takes the first item of its list
-        cfg = None
-    gfiles, grep_ = game_files(name, current, files[f"levels/{name}/level.cform"], rep.get("start"),
-                               rep.get("seeds", []), target, cfg=cfg, pickups=rep.get("pickups", ()),
-                               visuals=rep.get("pickup_visuals"), people=rep.get("people", ()),
-                               people_visuals=rep.get("people_visuals"), lamps=rep.get("lamp_points", ()),
-                               fires=rep.get("fires", ()))
-    files.update(gfiles)
-    step(4, "write")
-    man = export_base.Manifest(gd)
-    man.before_write(files)
-    for rel, data in files.items():
-        p = os.path.join(gd, *rel.split("/"))
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "wb") as f:
-            f.write(data)
-    man.after_write(files)
-    step(5, "done")
-    rep = {k: val for k, val in rep.items() if k not in ("seeds", "pickups", "pickup_visuals", "people", "people_visuals",
-                                                 "lamp_points", "fires")}
-    return {"target": target, "gamedata": gd, "rawdata": raw, "scene": rep, "build": brep, "ai": grep_["ai"],
-            "graph": grep_["graph"], "files": sorted(files)}
+    def conv(out_raw, out_gamedata, game_read, prog, tgt):
+        return convert(read, level_dir, name, out_raw, out_gamedata, game_read, prog, tgt, read_original)
+    return transfer.to_game(name, game_folder, conv, target, release, progress, True)

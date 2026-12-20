@@ -3,7 +3,7 @@ import struct
 
 import numpy as np
 
-from suu.core import foura_level, metro_scene
+from suu.plugins.metro import foura_level, scene as metro_scene
 
 
 def test_engine_shaders():
@@ -60,7 +60,8 @@ def test_opaque_alpha(tmp_path, monkeypatch):
 
 def test_texture_aliases_and_placeholder():
     import struct as st
-    from suu.core import dds, foura_tex
+    from suu.core import dds
+    from suu.plugins.metro import foura_tex
     strings = [b"concrete\\old", b"concrete\\new", b"metal\\a", b"metal\\b"]
     recs = b"".join(st.pack("<IIBII", 0, 9, 4, a, b) for a, b in ((0, 1), (2, 3)))
     body = st.pack("<IIBI", 0xB173A2DC, len(recs) + 5, 4, 2) + recs

@@ -15,10 +15,6 @@ GAMES = {
     "build": "X-Ray build",
     "s2": "S.T.A.L.K.E.R. 2 (Unreal Engine 5)",
     "s2_2011": "S.T.A.L.K.E.R. 2 (2011 prototype, X-Ray 2.0)",
-    "metro2033": "Metro 2033 (4A Engine)",
-    "metro2033_redux": "Metro 2033 Redux (4A Engine)",
-    "metro_ll": "Metro: Last Light (4A Engine)",
-    "metro_ll_redux": "Metro: Last Light Redux (4A Engine)",
 }
 
 
@@ -38,12 +34,19 @@ def detect_game(vfs):
     blob = " ".join(names) + " " + src.lower()
     has = lambda p: vfs.find(p) is not None  # noqa: E731
 
-    def pick(gid, extra=""):
-        return gid, GAMES[gid] + (f" · {extra}" if extra else "")
+    from . import plugin_api
+    names_ = dict(GAMES, **plugin_api.game_names())
 
-    fa = next((a for a in vfs.archives if getattr(a, "kind", "") == "4a" and getattr(a, "game", None)), None)
-    if fa is not None:                        # Metro: content.vfi / content.vfx
-        return pick(fa.game)
+    def pick(gid, extra=""):
+        return gid, names_.get(gid, gid) + (f" · {extra}" if extra else "")
+
+    for pl in plugin_api.plugins():         # other games first: their folders hold no X-Ray files
+        try:
+            gid = pl.detect(vfs)
+        except Exception:  # noqa: BLE001
+            gid = None
+        if gid:
+            return pick(gid)
     if "stalker2-x64.cmd" in blob or "xr2-dsgn" in blob or has("xr2-dsgn/resources") or \
             (has("resources/exported/models") and has("resources/sources/material_instances")) or \
             (has("exported/models") and has("sources/material_instances")):

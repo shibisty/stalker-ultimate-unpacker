@@ -572,6 +572,14 @@ def details(data, obj_dir, ref_prefix, g):
 CLS_PS = 11
 
 
+def particle_object(L, sect, name, ref, pos, rot=(0.0, 0.0, 0.0), game_type=1):
+    """one particle system as a ps.part object"""
+    _custom(L, sect, CLS_PS, name, pos, rot)
+    L.w(sect, "version", 0x13)
+    L.w(sect, "ref_name", ref)
+    L.w(sect, "game_type", game_type)
+
+
 def particles(data, g):
     """level.ps_static -> ps.part (LTX: particle objects with their library name, place and game types)."""
     from .particles import parse_ps_static

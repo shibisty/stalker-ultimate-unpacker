@@ -1,7 +1,7 @@
 """Metro (4A Engine) archives: indexes, patches, LZ4 chains, texture pieces (synthetic files)."""
 import struct
 
-from suu.core import foura, foura_tex
+from suu.plugins.metro import foura, foura_tex
 from suu.core.vfs import VFS
 
 

@@ -1,80 +1,30 @@
-"""The people of a Metro level as the game's stalkers: their Metro look (human_ogf on the game's stalker skeleton and
-animations), a specific character each (config/gameplay/character_desc_metro_<level>.xml, listed in system.ltx
-[profiles] specific_characters_files) whose <visual> is that model, and a stalker in all.spawn copied from one of the
-game's (spawner.make_packet: logic and story ids cleared) with that specific character.
-
-Who counts as a person: a root entity of level.bin (not the player) whose model has the Biped skeleton (bip01_pelvis,
-bip01_head) - Metro's station people are NPC_FX / EFFECT / O_ENTITY / WOMAN / KID with scripted animation; here
-they are stalkers of the "stalker" community without logic (they stand, look around, react)."""
-import math
+"""People of another engine's level as the game's stalkers: a specific character each
+(config/gameplay/character_desc_metro_<level>.xml, listed in system.ltx [profiles] specific_characters_files) whose
+<visual> is the plugin's model of that person, and a stalker in all.spawn copied from one of the game's
+(spawner.make_packet: logic and story ids cleared) with that specific character. The plugin finds the people and
+makes their models (Metro: plugins/metro/people.py, Cryostasis: plugins/cryostasis/people.py); they stand, look
+around, react - no logic. A person may carry a community (6th field): "zombied" makes them the game's hostile
+zombied stalkers (Cryostasis' crew)."""
 import os
 import re
 import struct
 
 import numpy as np
 
-SKIP = {"PLAYER", "PLAYERS_HANDS", "PLAYERS_KNIFE", "PLAYER_MAP"}
 TEMPLATE_SECTIONS = ("stalker", "sim_stalker", "stalker_fresh_zombied")
 ICON = "ui_npc_u_stalker_neytral_balon_1"
 VOICE = "characters_voice\\human_01_ukr\\stalker\\"
 
 
-def is_person(model):
-    names = {b["name"].lower() for b in (model or {}).get("bones") or []}
-    return "bip01_pelvis" in names and "bip01_head" in names and any("bones" in p for p in model.get("parts") or [])
-
-
-def people(placed, model_of):
-    """-> [(id, position, yaw, model file, preset)]"""
-    out = []
-    for e, W, f, preset in placed:
-        if e["cls"] in SKIP or e.get("parent", 0xFFFF) != 0xFFFF:
-            continue
-        d = model_of(f)
-        if not is_person(d):
-            continue
-        W = np.asarray(W, np.float64)
-        fwd = W[2, :3]
-        out.append((int(e["id"]), [float(v) for v in W[3, :3]], float(math.atan2(fwd[0], fwd[2])), f, preset or ""))
-    return out
-
-
-def write_models(items, model_of, tpl, tex, tex_name, out_gamedata):
-    """the people's models as stalker OGFs (meshes/metro/<file>.ogf) -> {model key: visual name}"""
-    from . import foura_model, human_ogf
-    vis = {}
-    for _id, _pos, _yaw, f, preset in items:
-        key = f + ("@" + preset if preset else "")
-        if key in vis:
-            continue
-        d = model_of(f)
-        pre = next((p for p in d.get("presets") or [] if p["name"].lower() == preset), None) if preset else None
-        parts = [p for p in foura_model.apply_preset(d["parts"], pre)
-                 if not foura_model.COLLISION_RE.search(p.get("surface") or "")
-                 and not foura_model.HIDDEN_TEX_RE.search(p["texture"])]
-        for p in parts:
-            tex.use(p["texture"], True)
-        try:
-            data, _rep = human_ogf.build(dict(d, parts=parts), tpl, tex_name)
-        except ValueError:
-            vis[key] = None
-            continue
-        rel = "metro/" + key.replace("@", "_")
-        pth = os.path.join(out_gamedata, "meshes", *rel.split("/")) + ".ogf"
-        os.makedirs(os.path.dirname(pth), exist_ok=True)
-        with open(pth, "wb") as fo:
-            fo.write(data)
-        vis[key] = rel.replace("/", "\\")
-    return vis
-
-
 def characters_xml(level, chars):
-    """chars: [(id, visual, name)] -> character_desc_metro_<level>.xml bytes"""
+    """chars: [(id, visual, name[, community])] -> character_desc_metro_<level>.xml bytes"""
     out = ['<?xml version="1.0" encoding="windows-1251" ?>', "<xml>"]
-    for cid, visual, name in chars:
+    for ch in chars:
+        cid, visual, name = ch[:3]
+        comm = ch[3] if len(ch) > 3 and ch[3] else "stalker"
         out += [f'\t<specific_character id="{cid}" no_random="1">', f"\t\t<name>{name}</name>", f"\t\t<icon>{ICON}</icon>",
                 "\t\t<bio>metro</bio>", "\t\t<class>stalker</class>",
-                "\t\t<community>stalker</community> <terrain_sect>stalker_terrain</terrain_sect>",
+                f"\t\t<community>{comm}</community> <terrain_sect>stalker_terrain</terrain_sect>",
                 "\t\t<rank>100</rank>", "\t\t<reputation>0</reputation>",
                 '\t\t<money min="50" max="300" infinitive="0"/>', f"\t\t<snd_config>{VOICE}</snd_config>",
                 "\t\t<crouch_type>-1</crouch_type>", f"\t\t<visual>{visual}</visual>",
@@ -110,8 +60,8 @@ def _set_sz(pk, at, value, state_at):
 def add(allspawn, level, items, vis, ai, ct, graph_pos=None):
     """the people into all.spawn (earlier ones of this level, named suu_<level>_npc_*, removed first).
     -> (bytes, [(character id, visual, name)], report)"""
-    from . import spawn, spawn_schema as ss
-    from .spawner import all_spawn_next_id, append_all_spawn, make_packet, remove_all_spawn
+    from .. import spawn, spawn_schema as ss
+    from ..spawner import all_spawn_next_id, append_all_spawn, make_packet, remove_all_spawn
     prefix = f"suu_{level}_npc_"
     objs = spawn.all_spawn(allspawn)
     old = [o["name"] for o in objs if o["name"].startswith(prefix)]
@@ -123,7 +73,9 @@ def add(allspawn, level, items, vis, ai, ct, graph_pos=None):
         return allspawn, [], {"error": "no stalker in all.spawn to copy"}
     sid = all_spawn_next_id(allspawn)
     new, chars, skipped = [], [], 0
-    for eid, pos, yaw, f, preset in items:
+    for it in items:
+        eid, pos, yaw, f, preset = it[:5]
+        comm = it[5] if len(it) > 5 else ""
         v = vis.get(f + ("@" + preset if preset else ""))
         if not v:
             skipped += 1
@@ -144,13 +96,13 @@ def add(allspawn, level, items, vis, ai, ct, graph_pos=None):
                               None, (gv, min(dist, 1000.0), int(node)))
         obj = spawn.packet(pk, 0, len(pk))
         ex = ss.partial_extra(pk, 0, len(pk), obj["section"])
-        from .spawner import header_offsets
+        from ..spawner import header_offsets
         st = header_offsets(pk, 0)["state"]
         for key, val in (("char_name_at", ""), ("spec_char_at", cid)):     # the later one first: offsets hold
             if key in ex:
                 pk = _set_sz(pk, ex[key], val, st)
         new.append((pk, upd))
-        chars.append((cid, v, os.path.basename(f.replace("\\", "/"))))
+        chars.append((cid, v, os.path.basename(f.replace("\\", "/")), comm))
     if new:
         allspawn = append_all_spawn(allspawn, new)
     return allspawn, chars, {"npc": len(new), "removed": len(old), "skipped": skipped, "template": tpl["name"]}

@@ -649,6 +649,11 @@ def build(read_raw, read_game, level_rel, level_dir, progress=None, lightmaps=Tr
             if struct.unpack_from("<I", lt, qq + 4)[0] == 3:
                 sun_dir = np.array(struct.unpack_from("<3f", lt, qq + 68), np.float64)
                 break
+    if sun_dir is None and bp.get("sun_dir"):      # a level from another engine: its sun ([build_params] sun_dir)
+        try:
+            sun_dir = np.array([float(x) for x in str(bp["sun_dir"]).split(",")[:3]], np.float64)
+        except ValueError:
+            sun_dir = None
     # xrLC's static lights as the SDK makes them ([build_params]: hemi_quality 1-3, sun_quality 0-3, lm_jitter 1/4/9)
     from . import xrlc_light as xl
     # which game's xrLC: SoC levels keep a level.gct of their own, Clear Sky and Call of Pripyat do not
@@ -1036,7 +1041,7 @@ def build(read_raw, read_game, level_rel, level_dir, progress=None, lightmaps=Tr
         # a directional record under the $sun controller - the weather sets its colour and direction in the game
         sun = bytearray(108)
         struct.pack_into("<II4f", sun, 0, 1, 3, 1.0, 1.0, 1.0, 1.0)      # as SoC escape's sun: controller 1
-        d = np.array([0.8403, -0.4226, 0.3395])
+        d = np.array([0.8403, -0.4226, 0.3395]) if sun_dir is None else np.asarray(sun_dir, np.float64)
         struct.pack_into("<3f", sun, 68, *(d / np.linalg.norm(d)))
         struct.pack_into("<f", sun, 80, 1000.0)
         lights6 = bytes(sun) + lights6

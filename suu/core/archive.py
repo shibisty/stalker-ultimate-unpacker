@@ -52,11 +52,13 @@ def is_container_name(name: str) -> bool:
     return bool(CONTAINER_RE.search(name))
 
 
-FOURA_RE = re.compile(r"(^|[\\/])content\.vf[ix]$", re.I)   # Metro (4A Engine) archive indexes
-
-
 def is_archive_name(name: str) -> bool:
-    return is_xray_name(name) or is_container_name(name) or bool(SPARE_RE.search(name)) or bool(FOURA_RE.search(name))
+    return is_xray_name(name) or is_container_name(name) or bool(SPARE_RE.search(name)) or _plugin_archive_name(name)
+
+
+def _plugin_archive_name(name):
+    from . import plugin_api
+    return any(p.is_archive_name(name) for p in plugin_api.plugins())
 
 
 _CACHE_ROOT = None
@@ -651,9 +653,11 @@ class RarArchive(Archive):
 def open_archive(path) -> Archive:
     """Open by content first (zip signature), then by name; X-Ray archives by their chunk chain."""
     low = path.lower()
-    if FOURA_RE.search(low):
-        from .foura import FourAArchive
-        return FourAArchive(path)
+    from . import plugin_api
+    for pl in plugin_api.plugins():          # another game's archive file
+        arc = pl.open_archive(path)
+        if arc is not None:
+            return arc
     with open(path, "rb") as f:
         magic = f.read(8)
     if magic[:4] == b"PK\x03\x04" or (low.endswith((".zip", ".pk3", ".pk4")) and zipfile.is_zipfile(path)):

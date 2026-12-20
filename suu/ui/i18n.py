@@ -27,10 +27,19 @@ def _load(code):
         return {}
 
 
+def _plugins(code):
+    try:
+        from ..core import plugin_api
+        return plugin_api.locales(code)
+    except Exception:  # noqa: BLE001 - the program's own texts still work
+        return {}
+
+
 def set_language(code):
+    """the language's texts; game plugins add theirs (core/plugin_api.py: GamePlugin.locales)"""
     global _cur, _fallback, current
-    _fallback = _load("en")
-    _cur = _load(code) or _fallback
+    _fallback = {**_plugins("en"), **_load("en")}
+    _cur = {**_plugins(code), **_load(code)} if _load(code) else _fallback
     current = code
 
 

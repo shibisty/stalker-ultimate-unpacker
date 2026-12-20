@@ -131,5 +131,5 @@ def lightmap_dds(lmap, side=2048, ambient=VIEW_AMBIENT):
     px = np.empty((side, side, 4), np.uint8)
     px[..., 0] = px[..., 1] = px[..., 2] = g
     px[..., 3] = 255
-    from .lightmap import dds_bgra
+    from ...core.lightmap import dds_bgra
     return dds_bgra(px)

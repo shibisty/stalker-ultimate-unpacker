@@ -1,4 +1,5 @@
-from suu.core import metro_lamps as ml, metro_scene as ms
+from suu.core.transfer import lamps as ml
+from suu.plugins.metro import scene as ms
 
 
 def test_lamp_fields_walk_back():

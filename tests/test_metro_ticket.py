@@ -1,7 +1,7 @@
 """Tickets to the brought levels: the script, the ltx merge, the patches of system.ltx and bind_stalker.script."""
 import pytest
 
-from suu.core import metro_ticket as mt
+from suu.core.transfer import ticket as mt
 
 
 def test_patches_once():

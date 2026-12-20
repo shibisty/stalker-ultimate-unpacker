@@ -13,7 +13,8 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from suu.core import metro_scene, xrlc  # noqa: E402
+from suu.core import transfer, xrlc  # noqa: E402
+from suu.plugins.metro import scene as metro_scene  # noqa: E402
 from suu.core.vfs import VFS  # noqa: E402
 
 
@@ -76,7 +77,7 @@ def main():
             with open(p, "wb") as f:
                 f.write(v)
         print(brep)
-        files, grep_ = metro_scene.game_files(a.name, game, files[f"levels/{a.name}/level.cform"], rep.get("start"),
+        files, grep_ = transfer.game_files(a.name, game, files[f"levels/{a.name}/level.cform"], rep.get("start"),
                                               rep.get("seeds", []), a.target, pickups=rep.get("pickups", ()),
                                               visuals=rep.get("pickup_visuals"), progress=lambda n: print(f"[{time.time() - t:6.1f}s] AI nodes {n}", flush=True)
                                               if n % 5000 < 200 else None)

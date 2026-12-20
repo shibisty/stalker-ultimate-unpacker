@@ -18,14 +18,14 @@ Paths come without the leading "content\\": maps/l00_intro/level, meshes/..., te
 import os
 import struct
 
-from .archive import Archive, ArchiveError, Entry
+from ...core.archive import Archive, ArchiveError, Entry
 
 GAMES = {"metro2033": "Metro 2033", "metro2033_redux": "Metro 2033 Redux", "metro_ll": "Metro: Last Light",
          "metro_ll_redux": "Metro: Last Light Redux"}
 
 
 def _native():
-    from .fast import native
+    from ...core.fast import native
     return native if native is not None and hasattr(native, "quicklz") else None
 
 

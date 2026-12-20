@@ -1,4 +1,4 @@
-"""A Metro person as a S.T.A.L.K.E.R. NPC model: the Metro mesh skinned to the game's own stalker skeleton, so the
+"""Another engine's person (a Biped skeleton: Metro, Cryostasis) as a S.T.A.L.K.E.R. NPC model: the Metro mesh skinned to the game's own stalker skeleton, so the
 game's stalker animations (motion refs) drive it and its physics (IK data) are the stalker's.
 
 The Metro human skeleton is a Biped with the same bip01_* names as the stalker's; turned round (Metro people face
@@ -17,13 +17,28 @@ import struct
 
 import numpy as np
 
-from .ogf_write import _chunk, _header, _sz, tangents
+from ..ogf_write import _chunk, _header, _sz, tangents
 
 FVF_2L = 0x240E3300
 MT_SKELETON_ANIM = 3
 STAND_IN = {"eye_left": ("bn_eyeball_l", "bip01_head"), "eye_right": ("bn_eyeball_r", "bip01_head"),
             "eyelid_1": ("bip01_head",), "jaw_1": ("bn_jaw", "bip01_head"), "bip01_tail": ("bip01_pelvis",)}
 TURN = np.diag([-1.0, 1.0, -1.0])
+TEMPLATE_STALKERS = ("actors\\neytral\\stalker_neytral_balon_1", "actors\\neytral\\stalker_neytral_1",
+                     "actors\\neytral\\stalker_neytral_2", "actors\\stalker_neutral\\stalker_neutral_1",
+                     "actors\\stalker_neutral\\stalker_neutral_2", "actors\\stalker_neutral\\stalker_neutral_3")
+
+
+def find_template(game_read):
+    """the first stalker model of the target game that reads as a template, or None"""
+    for cand in TEMPLATE_STALKERS:
+        data = game_read("meshes/" + cand.replace("\\", "/") + ".ogf")
+        if data:
+            try:
+                return read_template(data)
+            except (ValueError, struct.error):
+                continue
+    return None
 
 
 def _chunks(b, s=0, e=None):
@@ -79,22 +94,29 @@ def euler_xyzi(R):
 
 
 def build(model, tpl, tex_of, shader="models\\model"):
-    """model: foura_model.read_model of a Metro person; tpl: read_template; tex_of(metro texture) -> game texture
-    name. -> (OGF bytes, report)"""
-    from .foura_model import bind_world
+    """model: {"bones": [{"name" (bip01_* as the stalker's), "parent" (name)}], "parts": [{"pos", "nor", "uv", "idx",
+    "bones" (n, k) indices into "bones", "weights" (n, k), "texture"}], "world": [4x4 row-vector bind per bone]
+    (Metro: made from its bones by foura_model.bind_world when missing), "turn": 3x3 that turns the model to face as
+    the stalker's bind does (Metro: 180 degrees about Y; default)}; tpl: read_template; tex_of(texture) -> game
+    texture name. -> (OGF bytes, report)"""
     mb = model.get("bones") or []
     if not mb:
         raise ValueError("the model has no skeleton")
     mnames = [b["name"].lower() for b in mb]
     mindex = {n: i for i, n in enumerate(mnames)}
     mparent = [(b["parent"] or "").lower() for b in mb]
-    W = [np.asarray(w, np.float64) for w in bind_world(mb)]
+    if model.get("world") is not None:
+        W = [np.asarray(w, np.float64) for w in model["world"]]
+    else:
+        from ...plugins.metro.foura_model import bind_world
+        W = [np.asarray(w, np.float64) for w in bind_world(mb)]
+    turn = np.asarray(model.get("turn", TURN), np.float64)
     # turned round, scaled so the pelvis is as high as the stalker's (0.98 m in SoC; from the template's bind)
     tW = {}
     for i, n in enumerate(mnames):
         m = np.eye(4)
-        m[:3, :3] = W[i][:3, :3] @ TURN
-        m[3, :3] = W[i][3, :3] @ TURN
+        m[:3, :3] = W[i][:3, :3] @ turn
+        m[3, :3] = W[i][3, :3] @ turn
         tW[n] = m
     names, parents = tpl["names"], tpl["parents"]
     sp = _stalker_pelvis_y(tpl)
@@ -136,8 +158,8 @@ def build(model, tpl, tex_of, shader="models\\model"):
     for part in model["parts"]:
         if not len(part["idx"]) or "bones" not in part:
             continue
-        P = np.asarray(part["pos"], np.float64) @ TURN * s
-        N = np.asarray(part["nor"], np.float64) @ TURN
+        P = np.asarray(part["pos"], np.float64) @ turn * s
+        N = np.asarray(part["nor"], np.float64) @ turn
         N /= np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-9)
         UV = np.asarray(part["uv"], np.float64)
         F = np.asarray(part["idx"], np.int64).reshape(-1, 3)
@@ -173,9 +195,21 @@ def build(model, tpl, tex_of, shader="models\\model"):
     return out, {"scale": round(float(s), 3), "parts": len(kids), "verts": nverts}
 
 
+def stalker_world(tpl):
+    """{bone: its 4x4 bind in model space} of the stalker template"""
+    from ..ogf_old import _euler_mat
+    world = {}
+    for k, n in enumerate(tpl["names"]):
+        rec, at = tpl["ik"][k], tpl["ik_bind_at"][k]
+        L = _euler_mat(struct.unpack_from("<3f", rec, at), struct.unpack_from("<3f", rec, at + 12))
+        par = tpl["parents"][k]
+        world[n] = L @ world[par] if par in world else L
+    return world
+
+
 def _stalker_pelvis_y(tpl):
     """the pelvis' height in the template's bind (its IK chain from the root)"""
-    from .ogf_old import _euler_mat
+    from ..ogf_old import _euler_mat
     world = {}
     for k, n in enumerate(tpl["names"]):
         rec = tpl["ik"][k]

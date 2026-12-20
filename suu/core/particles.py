@@ -295,6 +295,37 @@ def parse_ps_static(data):
     return out
 
 
+def write_ps_static(items, version=0):
+    """[(library name, 4x4 matrix)] -> level.ps_static bytes (SoC's own: no version chunk, no game types; version 1:
+    chunk 0 with the version, u16 game types 0xFFFF = any game)"""
+    out = []
+    if version:
+        out.append(struct.pack("<III", 0, 4, version))
+    for k, (name, m) in enumerate(items):
+        body = (struct.pack("<H", 0xFFFF) if version else b"") + name.encode("cp1251", "replace") + b"\0" + \
+            np.asarray(m, "<f4").reshape(16).tobytes()
+        out.append(struct.pack("<II", k + (1 if version else 0), len(body)) + body)
+    return b"".join(out)
+
+
+def ps_part_items(part_text):
+    """ps.part (the SDK scene's particle objects) -> [(library name, 4x4 matrix)]"""
+    from . import sdk
+    from .xform import compose
+    out = []
+    vec = lambda v: [float(x) for x in str(v).split(",")[:3]]  # noqa: E731
+    for sect, o in sdk.parse_ltx(part_text or "").items():
+        if not sect.startswith("object_") or not o.get("ref_name"):
+            continue
+        try:
+            pos, rot = vec(o.get("position", "0,0,0")), vec(o.get("rotation", "0,0,0"))
+            scale = vec(o.get("scale", "1,1,1"))
+        except ValueError:
+            continue
+        out.append((o["ref_name"], compose(pos, (rot[1], rot[0], rot[2]), scale)))
+    return out
+
+
 def describe_domain(d):
     t = DOMAIN_NAMES[d["type"]] if d["type"] < len(DOMAIN_NAMES) else str(d["type"])
     f = lambda v: "(" + ", ".join(f"{x:.3g}" for x in v) + ")"  # noqa: E731

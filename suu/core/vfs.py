@@ -2,7 +2,6 @@
 a single archive, or any folder. Archives (X-Ray and zip/7z/rar) also open in place as folders, nested ones too."""
 import hashlib
 import os
-import struct
 import re
 import threading
 
@@ -313,6 +312,15 @@ class VFS:
                 except OSError:
                     pass
         scan(root, 0)
+        from . import plugin_api              # other games: their own files are not X-Ray archives
+        skip = set()
+        for pl in plugin_api.plugins():
+            try:
+                skip |= {os.path.normcase(os.path.abspath(x)) for x in pl.skip_files(root)}
+            except Exception as e:  # noqa: BLE001 - a plugin's error does not stop the mount
+                self.errors.append(f"{pl.id}: {e}")
+        if skip:
+            found = [p for p in found if os.path.normcase(os.path.abspath(p)) not in skip]
         found = [(p, None) for p in found]
         found += self._folder_archives(root)
 
@@ -333,17 +341,16 @@ class VFS:
             self.archives.append(arc)
             for e in arc.entries:
                 self.root.add_file(arc.prefix + e.path, arc, e)
-        from . import foura                    # Metro (4A Engine): content.vfi / content.vfx with their data files
-        ix = foura.index_of(root)
-        if ix is not None:
+        for pl in plugin_api.plugins():          # other games' archives (Metro, Survarium...)
             try:
-                arc = foura.FourAArchive(ix)
-                arc.prefix = "content/"
+                arcs = pl.mount(root) or []
+            except Exception as e:  # noqa: BLE001
+                self.errors.append(f"{pl.id}: {e}")
+                continue
+            for arc in arcs:
                 self.archives.append(arc)
                 for e in arc.entries:
                     self.root.add_file(arc.prefix + e.path, arc, e)
-            except (ArchiveError, OSError, ValueError, struct.error) as e:
-                self.errors.append(f"{os.path.basename(ix)}: {e}")
         for arc in ixray_addons(root, self.errors):   # IX-Ray: folder addons go over the archives
             self.archives.append(arc)
             for e in arc.entries:

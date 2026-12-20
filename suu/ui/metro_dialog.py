@@ -1,4 +1,4 @@
-"""A Metro level into a S.T.A.L.K.E.R. game: where (the game folder), which game, the level's name, the quality."""
+"""Another game's level into a S.T.A.L.K.E.R. game: where (the game folder), which game, the level's name, the quality."""
 import os
 import re
 
@@ -11,12 +11,14 @@ from .i18n import tr
 class MetroToXRayDialog(QDialog):
     TARGETS = ("", "soc", "cs", "cop")
 
-    def __init__(self, parent, level_name, settings):
+    def __init__(self, parent, level_name, settings, prefix="", keys="mx", quality=True):
+        """level_name: the level's default name in S.T.A.L.K.E.R. (prefix before it); keys: the locale keys of the
+        title and the text (<keys>.title, <keys>.info - the plugin's editor_keys)"""
         super().__init__(parent)
-        self.settings = settings
-        self.setWindowTitle(tr("mx.title"))
+        self.settings, self.prefix = settings, prefix
+        self.setWindowTitle(tr(keys + ".title"))
         lay = QVBoxLayout(self)
-        info = QLabel(tr("mx.info"))
+        info = QLabel(tr(keys + ".info"))
         info.setWordWrap(True)
         lay.addWidget(info)
         form = QFormLayout()
@@ -31,18 +33,24 @@ class MetroToXRayDialog(QDialog):
         for t in self.TARGETS:
             self.target.addItem(tr("mx.target_" + (t or "auto")), t)
         form.addRow(tr("mx.target"), self.target)
-        self.name = QLineEdit(re.sub(r"[^0-9a-z_]+", "_", ("metro_" + level_name).lower()))
+        self.name = QLineEdit(self._name_of(level_name))
         form.addRow(tr("mx.name"), self.name)
         self.quality = QComboBox()
         self.quality.addItem(tr("mx.draft"), False)
         self.quality.addItem(tr("mx.release"), True)
-        form.addRow(tr("mx.quality"), self.quality)
+        if quality:                   # the editor's scene: the quality is asked by "To the game"
+            form.addRow(tr("mx.quality"), self.quality)
+        else:
+            self.quality.hide()
         lay.addLayout(form)
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         bb.accepted.connect(self._ok)
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
         self.resize(560, self.sizeHint().height())
+
+    def _name_of(self, level):
+        return re.sub(r"[^0-9a-z_]+", "_", (self.prefix + level).lower())
 
     def _browse(self):
         d = QFileDialog.getExistingDirectory(self, tr("mx.folder"), self.folder.text())
