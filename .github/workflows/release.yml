@@ -62,7 +62,11 @@ jobs:
       ref: ${{ needs.check.outputs.tag }}
 
   publish:
+    # also when a build job did not finish: GitHub at times has no macOS runner for 15 minutes and cancels the job
+    # ("The job was not acquired by Runner of type hosted"). The release then goes out with the packages there
+    # are (Windows and Linux are required); "Re-run failed jobs" later adds the missing one to the same release
     needs: [check, build]
+    if: ${{ always() && needs.check.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -73,6 +77,9 @@ jobs:
         working-directory: packages
         run: |
           ls -l
+          ls *.zip > /dev/null 2>&1 || { echo "::error::No Windows package: nothing is released"; exit 1; }
+          ls *.tar.gz > /dev/null 2>&1 || { echo "::error::No Linux package: nothing is released"; exit 1; }
+          ls *.dmg > /dev/null 2>&1 || echo "::warning::No macOS package in this release (the macOS build did not run)"
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: GitHub Release
