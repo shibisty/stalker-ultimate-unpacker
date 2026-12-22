@@ -45,6 +45,9 @@ FOLIAGE_LOD = 2
 STATIC_DIAG = 6.0
 TILE = 128.0
 TEX_SIZE = 1024
+TEX_BIG = 2048                         # ... for the textures stretched the most (S2's are 2048 - 4096 virtual ones)
+TEX_BIG_SPAN = 2.5                     # metres a texture covers per repeat, from which it is one of those
+TEX_BIG_MAX = 120                      # at most so many (an opaque one: 2.8 MB against 0.7)
 TERRAIN_STEP = 2
 SEED_STEP = 32.0
 MU_DEFAULT = "def_shaders\\def_objects_lod"
@@ -236,9 +239,13 @@ class Textures:
         self.src = {}            # key -> the viewer's texture name, or ("terrain", rgba)
         self.alpha = set()
         self.masked = set()      # alpha-tested keys: an alpha that is no mask (roughness, height) is made opaque
+        self.detail = {}         # key of a layered material's picture -> (key of its detail texture, repeats)
+        self.span = {}           # key -> metres per repeat of the texture on the meshes that use it (the most)
+        self.details = True
+        self._big = None
         self.sink = TextureSink(out_gamedata, FOLDER, self._dds, self._image, lambda t: FOLDER + "\\" + t.replace("/", "\\"))
 
-    def use(self, tex, alpha, normal=None, masked=False):
+    def use(self, tex, alpha, normal=None, masked=False, span=0.0):
         """a texture for a surface; one with its alpha (masked / translucent) is a copy of its own (`_a`): a
         texture shared by an opaque surface keeps an opaque alpha - props draw with def_objects_lod, which
         alpha-tests (S2's opaque alpha is roughness or height: the props had holes where a masked surface of
@@ -249,10 +256,18 @@ class Textures:
         if alpha:
             k += "_a"
         self.src.setdefault(k, tex)
+        self.span[k] = max(self.span.get(k, 0.0), float(span))
         if alpha:
             self.alpha.add(k)
             if masked:
                 self.masked.add(k)
+        elif self.details and k not in self.detail and str(tex).startswith("mat:"):
+            d = self.g.material_detail(tex)
+            if d:
+                dk = "detail/" + detail_key(d[0])          # a short name, as for detail objects
+                self.src.setdefault(dk, "tile:" + d[0])
+                self.sink.use(dk)
+                self.detail[k] = (dk, d[1])
         nk = ""
         if normal:
             nk = "nrm/" + tex_key(normal)
@@ -291,8 +306,11 @@ class Textures:
         if isinstance(s, tuple):
             return s[1]
         from . import texture as T
+        size = self.size_of(key)
+        if s.startswith("tile:"):
+            return self.g.detail_image(s[5:], TEX_BIG)           # few, and what the eye sees up close
         if s.startswith("mat:"):
-            return self.g.material_image(s, TEX_SIZE)
+            return self.g.material_image(s, size, flat=key in self.detail)
         nm, _s, h = s.partition("#")
         pk = self.g.level_package(nm)
         if pk is None:
@@ -301,7 +319,15 @@ class Textures:
         if e is None or self.g.class_name(e) != "Texture2D":
             return None
         t = T.read_texture2d(self.g.read_props(pk, e)[1], pk)
-        return T.to_rgba(t, pk.read_bulk, TEX_SIZE) if t is not None else None
+        return T.to_rgba(t, pk.read_bulk, size) if t is not None else None
+
+    def size_of(self, key):
+        """TEX_BIG for the TEX_BIG_MAX textures stretched the most over their meshes (a big thing unwrapped once:
+        a vehicle, a building's walls), TEX_SIZE for the rest (tiling textures are dense as they are)"""
+        if self._big is None:
+            wide = sorted((k for k, v in self.span.items() if v >= TEX_BIG_SPAN), key=lambda k: -self.span[k])
+            self._big = set(wide[:TEX_BIG_MAX])
+        return TEX_BIG if key in self._big else TEX_SIZE
 
     def _dds(self, key):
         from ...core import dxt
@@ -313,8 +339,7 @@ class Textures:
             return None
         img = np.ascontiguousarray(img[..., :4], np.uint8)
         if key not in self.alpha or (key in self.masked and not is_mask(img[..., 3])):
-            img = img.copy()
-            img[..., 3] = 255
+            return dxt.dds_dxt1(img)           # opaque: no alpha block, half the memory
         return dxt.dds_dxt5(img)
 
     def _image(self, t):
@@ -381,7 +406,8 @@ def convert(g, pk, options, name, out_raw, out_gamedata, game_read, progress=Non
         # a baked material ("mat:": its opacity is known) and foliage keep their alpha; a plain texture of a masked
         # material may hold roughness there
         t = tex.use(part["texture"], kind != 0, normal,
-                    masked=kind == 1 and not foliage and not str(part["texture"]).startswith("mat:"))
+                    masked=kind == 1 and not foliage and not str(part["texture"]).startswith("mat:"),
+                    span=0.0 if foliage else uv_span(part))
         gm = gamemtl(part)
         if mu:
             if foliage:
@@ -817,7 +843,13 @@ def convert(g, pk, options, name, out_raw, out_gamedata, game_read, progress=Non
                    "ladders": ladder_points(data.get("ladders") or [])}, f)
     report["ladders"] = len(data.get("ladders") or [])
     step(5, 6, "textures")
+    for k_, (dk, rep_) in tex.detail.items():        # layered materials: their base tile as a detail texture
+        if k_ in tex.sink.uses:
+            assoc[FOLDER + "\\" + k_.replace("/", "\\")] = \
+                f"{FOLDER}\\{dk.replace('/', chr(92))}, {rep_:.6f}, usage[diffuse]"
     tex.sink.write(game_read)
+    report["detail_textures"] = len({d for d, _r in tex.detail.values()})
+    report["textures_2048"] = len(tex._big or ())
     if assoc:
         from ...core.transfer.textures import section_lines
         p_ = os.path.join(out_gamedata, "textures", "textures.ltx")
@@ -838,6 +870,26 @@ def convert(g, pk, options, name, out_raw, out_gamedata, game_read, progress=Non
                              f"Сборка будет долгой, редактор и игра могут не потянуть: возьмите район меньше")
     step(6, 6, "done")
     return report
+
+
+def uv_span(part):
+    """metres of surface per repeat of the texture on a mesh part: sqrt(area / UV area). A tiling wall has
+    0.5 - 2; a thing unwrapped once into the picture has its own size"""
+    if "_span" in part:
+        return part["_span"]
+    v = 0.0
+    uv = part.get("uv")
+    if uv is not None and len(uv) == len(part["pos"]):
+        P = np.asarray(part["pos"], np.float64) / 100
+        U = np.asarray(uv, np.float64)
+        F = np.asarray(part["idx"], np.int64).reshape(-1, 3)
+        if len(F):
+            a = np.linalg.norm(np.cross(P[F[:, 1]] - P[F[:, 0]], P[F[:, 2]] - P[F[:, 0]]), axis=1).sum()
+            e1, e2 = U[F[:, 1]] - U[F[:, 0]], U[F[:, 2]] - U[F[:, 0]]
+            b = np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]).sum()
+            v = float(np.sqrt(a / b)) if b > 1e-9 else 0.0
+    part["_span"] = v
+    return v
 
 
 def nanite_spec(error):

@@ -95,3 +95,31 @@ def dds_dxt5(img, with_mips=True):
     pf = struct.pack("<II4sIIIII", 32, 0x4, b"DXT5", 0, 0, 0, 0, 0)
     caps = struct.pack("<IIII4x", 0x1000 | (0x8 | 0x400000 if with_mips else 0), 0, 0, 0)
     return hdr + pf + caps + b"".join(encode_dxt5(lv) for lv in levels)
+
+
+def encode_dxt1(img):
+    """(h, w, 4) RGBA uint8 -> DXT1 blocks bytes, opaque (the alpha is not kept): the colour halves of the DXT5
+    blocks, put in DXT1's four-colour order (c0 > c1; with c0 <= c1 a DXT1 block has a transparent index)"""
+    b = np.frombuffer(encode_dxt5(img), np.uint8).reshape(-1, 16)[:, 8:].copy()
+    c = b[:, :4].copy().view("<u2")
+    idx = b[:, 4:].copy().view("<u4")[:, 0]
+    swap = c[:, 0] < c[:, 1]
+    c[swap] = c[swap][:, ::-1]
+    idx[swap] ^= 0x55555555                    # indices 0 <-> 1, 2 <-> 3
+    idx[c[:, 0] == c[:, 1]] = 0
+    out = np.empty((len(b), 8), np.uint8)
+    out[:, :4] = c.view(np.uint8)
+    out[:, 4:] = idx.astype("<u4").view(np.uint8).reshape(-1, 4)
+    return out.tobytes()
+
+
+def dds_dxt1(img, with_mips=True):
+    """(h, w, 4) RGBA -> an opaque DXT1 DDS with its mip chain: half the size of DXT5"""
+    h, w = img.shape[:2]
+    levels = mips(img) if with_mips else [img]
+    flags = 0x1 | 0x2 | 0x4 | 0x1000 | 0x80000 | (0x20000 if with_mips else 0)
+    linear = max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * 8
+    hdr = struct.pack("<4sIIIIIII44x", b"DDS ", 124, flags, h, w, linear, 0, len(levels))
+    pf = struct.pack("<II4sIIIII", 32, 0x4, b"DXT1", 0, 0, 0, 0, 0)
+    caps = struct.pack("<IIII4x", 0x1000 | (0x8 | 0x400000 if with_mips else 0), 0, 0, 0)
+    return hdr + pf + caps + b"".join(encode_dxt1(lv) for lv in levels)

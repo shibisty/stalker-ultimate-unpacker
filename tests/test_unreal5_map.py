@@ -417,3 +417,57 @@ def test_nanite_pieces():
     assert T.nanite_error(G(), places, 10)[0] == T.NANITE_ERRORS[-1]
     assert T.nanite_error(G(), places[1:], 10) == (None, 0)
     assert N.find(b"\0" * 64 + b"NF" + b"\0" * 64, 0, 130, []) == -1
+
+
+def test_textures_detail_and_dxt1():
+    """opaque textures as DXT1; a layered material: flat colours + its base tile as an X-Ray detail texture; the
+    textures stretched the most get the bigger size"""
+    from suu.core import dds, dxt
+    from suu.plugins.unreal5 import transfer as T
+    from suu.plugins.unreal5.game import UeGame
+    rng = np.random.default_rng(1)
+    img = np.zeros((16, 16, 4), np.uint8)
+    img[..., :3] = rng.integers(0, 255, (4, 4, 1, 1, 3)).repeat(4, 2).repeat(4, 3).transpose(0, 2, 1, 3, 4).reshape(16, 16, 3)
+    img[:4, :4, :3] = (10, 200, 30)                       # a flat block: both colours equal
+    img[..., 3] = 7
+    d1 = dxt.dds_dxt1(img, with_mips=False)
+    assert d1[84:88] == b"DXT1" and len(d1) == 128 + 16 * 8
+    w, h, px, _i = dds.decode(d1)
+    got = np.frombuffer(px, np.uint8).reshape(h, w, 4)
+    assert (got[..., 3] == 255).all()                     # no block fell into DXT1's transparent mode
+    w, h, px, _i = dds.decode(dxt.dds_dxt5(img, with_mips=False))
+    assert np.array_equal(got[..., :3], np.frombuffer(px, np.uint8).reshape(h, w, 4)[..., :3])
+
+    # metres per repeat: a 4 x 4 m quad over the whole picture, and the same tiled 8 times
+    quad = {"pos": np.array([[0, 0, 0], [400, 0, 0], [400, 400, 0], [0, 400, 0]], np.float32),
+            "uv": np.array([[0, 0], [1, 0], [1, 1], [0, 1]], np.float32), "idx": np.array([0, 1, 2, 0, 2, 3])}
+    assert abs(T.uv_span(quad) - 4.0) < 1e-6
+    tiled = {k: v for k, v in quad.items() if k != "_span"}
+    tiled["uv"] = quad["uv"] * 8
+    assert abs(T.uv_span(tiled) - 0.5) < 1e-6
+
+    class G:                                              # a layered material: the base tile repeats 8 times
+        def material_detail(self, key):
+            return ("/Game/T_til_metal_01_D#1f", 8.0) if "layered" in key else None
+
+        def detail_image(self, name, size=1024):
+            return UeGame.detail_image(self, name, size)
+
+        def _img(self, ref, size):
+            a = np.zeros((4, 4, 4), np.uint8)
+            a[..., :3] = (100, 50, 20)
+            a[0, 0, :3] = (200, 100, 40)
+            return a
+    import tempfile
+    tex = T.Textures(G(), tempfile.mkdtemp())
+    name = tex.use("mat:/Game/M/MI_layered_wall@2a", False, span=20.0)
+    k = name[len(T.FOLDER) + 1:].replace("\\", "/")
+    dk, rep = tex.detail[k]
+    assert rep == 8.0 and dk.startswith("detail/") and tex.src[dk].startswith("tile:") and dk in tex.sink.uses
+    tex.use("mat:/Game/M/MI_layered_wall@2a", True)                    # its alpha copy: no detail
+    tex.use("/Game/T_til_brick_D", False, span=1.0)
+    assert len(tex.detail) == 1
+    assert tex.size_of(k) == T.TEX_BIG and tex.size_of("t_til_brick_d") == T.TEX_SIZE
+    det = tex._rgba(dk)                                   # around grey: colour over the tile's mean
+    assert det.shape == (4, 4, 4) and abs(int(det[1, 1, 0]) - 120) <= 2 and abs(int(det[0, 0, 0]) - 240) <= 3
+    assert abs(float(det[..., :3].mean()) - 127.5) < 3

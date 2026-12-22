@@ -268,8 +268,53 @@ class UeGame:
         t = T.read_texture2d(self.read_props(pk, e)[1], pk)
         return T.to_rgba(t, pk.read_bulk, size) if t is not None else None
 
-    def material_image(self, key, size=1024):
-        """the baked look of a "mat:" recipe texture: RGBA (size, size, 4) or None"""
+    def material_detail(self, key):
+        """a layered "mat:" material's base tile as a detail texture -> (texture name, repeats) or None. In the
+        game the tile (4096 px) repeats 2 - 8 times over the mesh; baked into the material's one picture each
+        repeat keeps 128 - 256 px. X-Ray has detail textures for exactly this"""
+        if not key.startswith("mat:"):
+            return None
+        mpath, _s, hh = key[4:].partition("@")
+        try:
+            prm = self.material_params(mpath, int(hh, 16) if hh else None)
+            if _recipe(prm) != "layered":
+                return None
+            ref = self._layer_ref(prm, "Base")
+            tx, ty = float(prm["scal"].get("Tile_X_Base", 1.0)), float(prm["scal"].get("Tile_Y_Base", 1.0))
+        except (ValueError, KeyError, IndexError, struct.error, TypeError):
+            return None
+        if ref is None or min(tx, ty) < 1.5 or abs(tx - ty) > 0.25 * max(tx, ty):
+            return None                     # X-Ray repeats a detail the same along u and v
+        return ref[0] + ("#%x" % ref[1] if ref[1] is not None else ""), (tx + ty) / 2
+
+    def detail_image(self, name, size=1024):
+        """a tile as an X-Ray detail texture: its colour over its mean, around grey (the engine draws base x detail
+        x 2) -> RGBA or None"""
+        nm, _s, h = name.partition("#")
+        img = self._img((nm, int(h, 16) if h else None), size)
+        if img is None:
+            return None
+        a = img[..., :3].astype(np.float32)
+        mean = np.maximum(a.reshape(-1, 3).mean(0), 1.0)
+        out = np.empty(img.shape[:2] + (4,), np.uint8)
+        out[..., :3] = np.clip(a / mean * 127.5 + 0.5, 0, 255).astype(np.uint8)
+        out[..., 3] = 255
+        return out
+
+    @staticmethod
+    def _layer_ref(prm, c):
+        tex, sw = prm["tex"], prm.get("switch", {})
+        if sw.get(f"Use{c}") is False or sw.get(f"UseD_{c}") is False:
+            return None
+        for k in [f"Diffuse_{c}_VT" if v else f"Diffuse_{c}" for v in ((True, False) if _use_vt(prm) else (False, True))]:
+            r = tex.get(k)
+            if r and not _placeholder(r[0]):
+                return r
+        return None
+
+    def material_image(self, key, size=1024, flat=False):
+        """the baked look of a "mat:" recipe texture: RGBA (size, size, 4) or None. flat: a layered material's
+        tiles as their mean colours (the base tile is drawn over it as a detail texture: material_detail)"""
         mpath, _s, hh = key[4:].partition("@")
         prm = self.material_params(mpath, int(hh, 16) if hh else None)
         kind = _recipe(prm)
@@ -278,7 +323,7 @@ class UeGame:
                 h = int(hh, 16) if hh else None
                 return self._bake_opacity(prm, size, self.material_kind(mpath, h) == 2)
             if kind == "layered":
-                return self._bake_layered(prm, size)
+                return self._bake_layered(prm, size, flat)
         except (ValueError, KeyError, IndexError, struct.error):
             return None
         return None
@@ -315,26 +360,21 @@ class UeGame:
             d[..., 3] = o.astype(np.uint8) if blended else np.clip((o - c) * 4 + 128, 0, 255).astype(np.uint8)
         return d
 
-    def _bake_layered(self, prm, size):
+    def _bake_layered(self, prm, size, flat=False):
         """S.T.A.L.K.E.R. 2's layered materials (M_PBR_Vehicle, M_PBR_Metal_DB…): a tiled base and three tiled
         layers coloured by their HUE colours, blended by the R, G, B of the mesh's own "RGB Mask" (its alpha: AO)"""
-        tex, vec, sc, sw = prm["tex"], prm["vec"], prm["scal"], prm.get("switch", {})
-        order = (True, False) if _use_vt(prm) else (False, True)
-
+        tex, vec, sc = prm["tex"], prm["vec"], prm["scal"]
         def layer_ref(c):
-            if sw.get(f"Use{c}") is False or sw.get(f"UseD_{c}") is False:
-                return None
-            for k in [f"Diffuse_{c}_VT" if v else f"Diffuse_{c}" for v in order]:
-                r = tex.get(k)
-                if r and not _placeholder(r[0]):
-                    return r
-            return None
+            return self._layer_ref(prm, c)
         u = (np.arange(size) + 0.5) / size
 
         def tiled(ref, tx, ty):
-            img = self._img(ref, 1024)
+            img = self._img(ref, 256 if flat else 1024)
             if img is None:
                 return None
+            if flat:
+                mean = img[..., :3].reshape(-1, 3).astype(np.float32).mean(0) / 255
+                return np.broadcast_to(mean, (size, size, 3)).copy()
             h, w = img.shape[:2]
             xi = (np.floor(u * tx * w).astype(int)) % w
             yi = (np.floor(u * ty * h).astype(int)) % h
