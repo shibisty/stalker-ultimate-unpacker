@@ -12,6 +12,19 @@ light themes, several languages. The formats are ported from the `@gmvjs/xray-v1
 
 ![Start page](docs/screenshots/start.png)
 
+
+## Related projects
+
+* **Game resource viewer** – [Game Model Viewer](https://chromewebstore.google.com/detail/game-model-viewer/fekpkhcdiimdfjhiamaadhpmfiikknof?authuser=0&hl=en) (Chrome extension)
+* **Game save viewer** – [shibisty/ext-gs](https://github.com/shibisty/ext-gs)
+* **Render museum** – [shibisty/blender-xray](https://github.com/shibisty/blender-xray)
+* **X-Ray 1.0 development history** – [shibisty/xray-vss-archive](https://github.com/shibisty/xray-vss-archive)
+* **Terrain for Godot** – [shibisty/godot-terra](https://github.com/shibisty/godot-terra)
+* **Particle editor** – [shibisty/particles-editor](https://github.com/shibisty/particles-editor)
+* **Material editor** – [shibisty/material-editor](https://github.com/shibisty/material-editor)
+* **Shader editor** – [shibisty/shader-editor](https://github.com/shibisty/shader-editor)
+* **Sound generator** – [shibisty/sound-generator](https://github.com/shibisty/sound-generator)
+
 ## Features
 
 - **A game folder as one tree.** All archives are mounted in the engine's order: patches over the base archives,
