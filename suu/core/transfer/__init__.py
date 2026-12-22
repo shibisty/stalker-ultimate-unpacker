@@ -54,7 +54,8 @@ def placeholder_dds(grey=128):
 
 
 def game_files(name, read_game, cform, start, seeds, game="soc", progress=None, cfg=None, pickups=(), visuals=None,
-               people=(), people_visuals=None, lamps=(), fires=(), lanims=None, indoor=True):
+               people=(), people_visuals=None, lamps=(), fires=(), lanims=None, indoor=True, catalog=None,
+               ladders=()):
     """After the build: the AI grid grown from the seeds over the level's collision (level.cform bytes), the level
     added to the game graph, level.ltx. read_game(path in gamedata) -> the game's current file.
     -> ({path in gamedata: bytes}, report)"""
@@ -76,7 +77,7 @@ def game_files(name, read_game, cform, start, seeds, game="soc", progress=None, 
         a = files.get("spawns/all.spawn") or read_game("spawns/all.spawn")
         if a is not None:
             try:
-                a2, srep = metro_spawn.add(a, name, pickups, ai, ct, visuals, graph_pos)
+                a2, srep = metro_spawn.add(a, name, pickups, ai, ct, visuals, graph_pos, catalog)
                 files["spawns/all.spawn"] = a2
                 rrep["items"] = srep
             except Exception as e:  # noqa: BLE001 - the level goes without them
@@ -120,6 +121,17 @@ def game_files(name, read_game, cform, start, seeds, game="soc", progress=None, 
                 rrep["lamps"] = lrep
             except Exception as e:  # noqa: BLE001 - the level goes without them
                 rrep["lamps"] = {"error": str(e)}
+    # the ladders: the game's climable objects
+    if ladders and ct is not None:
+        from . import lamps as metro_lamps
+        a = files.get("spawns/all.spawn") or read_game("spawns/all.spawn")
+        if a is not None:
+            try:
+                a2, drep = metro_lamps.add_ladders(a, name, ladders, ai, ct, graph_pos)
+                files["spawns/all.spawn"] = a2
+                rrep["ladders"] = drep
+            except Exception as e:  # noqa: BLE001 - the level goes without them
+                rrep["ladders"] = {"error": str(e)}
     # the campfires: copies of the game's own (SoC zone_flame_small camp_fire_*, CS/CoP campfire)
     if fires and ct is not None:
         from . import lamps as metro_lamps
@@ -217,7 +229,8 @@ def to_sdk(name, game_folder, converter, target=None, progress=None, indoor=True
     sprog = (lambda i, n, w: progress(i, n, w)) if progress else None
     rep = converter(raw, gd, current, sprog, target)
     pts = points_of(raw, name) or {}
-    pts.update(indoor=bool(indoor), target=target, source=source,
+    # the converter may know better (a Metro level on the surface): its "indoor" stays
+    pts.update(indoor=bool(pts.get("indoor", indoor)), target=target, source=source,
                summary={k: rep.get(k, 0) for k in SCENE_KEYS})
     with open(os.path.join(raw, "levels", name, POINTS_FILE), "w", encoding="utf-8") as f:
         json.dump(pts, f)
@@ -275,6 +288,31 @@ def sdk_to_game(name, game_folder, target=None, release=False, progress=None):
     if os.path.isfile(det) and f"levels/{name}/level.details" not in files:
         with open(det, "rb") as f:
             files[f"levels/{name}/level.details"] = f.read()
+    if f"levels/{name}/level.details" in files:
+        from ..details import short_textures
+        new_d, ren = short_textures(files[f"levels/{name}/level.details"])
+        for new_t, old_t in ren.items():          # the texture under its short name too
+            dds = current(f"textures/{old_t.replace(chr(92), '/')}.dds")
+            if dds:
+                files[f"textures/{new_t.replace(chr(92), '/')}.dds"] = dds
+            else:
+                new_d = files[f"levels/{name}/level.details"]   # no texture to copy: leave the names
+                break
+        files[f"levels/{name}/level.details"] = new_d
+    if f"levels/{name}/level.details" in files and target == "soc":
+        from ..details import textures_of, unbump_lines
+        tl = current("textures/textures.ltx")
+        new = unbump_lines(tl.decode("cp1251", "replace"), textures_of(files[f"levels/{name}/level.details"])) \
+            if tl else None
+        if new is not None:
+            files["textures/textures.ltx"] = new.encode("cp1251", "replace")
+    def has(rel):
+        return os.path.isfile(os.path.join(gd, *rel.split("/"))) or v.find(root + rel) is not None
+    miss = missing_textures(files, name, has)
+    if miss:
+        raise TransferError(f"{len(miss)} textures of the level are not in the game (it would stop loading "
+                            f"them): " + ", ".join(miss[:8]) + (" ..." if len(miss) > 8 else "") +
+                            " - make the scene again (the textures are written with it)")
     step(2, "ai")
     from .. import game_config
 
@@ -285,11 +323,20 @@ def sdk_to_game(name, game_folder, target=None, release=False, progress=None):
         cfg = game_config.load(current, listdir)
     except Exception:  # noqa: BLE001 - the ticket takes the first item of its list
         cfg = None
+    placed = scene_spawns(os.path.join(raw, "levels", name, "spawn.part"))
+    catalog = None
+    if placed:
+        from ..spawner import Catalog
+        try:
+            catalog = Catalog(current, listdir)
+        except Exception:  # noqa: BLE001 - then only sections the game's all.spawn has
+            catalog = None
     gfiles, grep_ = game_files(name, current, files[f"levels/{name}/level.cform"], pts.get("start"),
-                               pts.get("seeds", []), target, cfg=cfg, pickups=pts.get("pickups", ()),
+                               pts.get("seeds", []), target, cfg=cfg, pickups=list(pts.get("pickups", ())) + placed,
                                visuals=pts.get("pickup_visuals"), people=pts.get("people", ()),
                                people_visuals=pts.get("people_visuals"), lamps=pts.get("lamps", ()),
-                               fires=pts.get("fires", ()), indoor=pts.get("indoor", True))
+                               fires=pts.get("fires", ()), indoor=pts.get("indoor", True), catalog=catalog,
+                               ladders=pts.get("ladders", ()))
     files.update(gfiles)
     step(3, "write")
     man = export_base.Manifest(gd)
@@ -303,7 +350,57 @@ def sdk_to_game(name, game_folder, target=None, release=False, progress=None):
     v.close()
     step(4, "done")
     return {"target": target, "gamedata": gd, "rawdata": raw, "scene": dict(pts.get("summary") or {}), "build": brep,
-            "ai": grep_["ai"], "graph": grep_["graph"], "files": sorted(files)}
+            "ai": grep_["ai"], "graph": grep_["graph"], "items": grep_.get("items"), "ladders": grep_.get("ladders"),
+            "files": sorted(files)}
+
+
+def scene_spawns(path):
+    """what was put on the scene in the editor (spawn.part: monsters, items...) as pickups for items.add:
+    [("item:<section>", id, position, "", "")] - made in the game from an object of that section of its all.spawn"""
+    from .. import sdk
+    if not os.path.isfile(path):
+        return []
+    with open(path, "rb") as f:
+        ltx = sdk.parse_ltx(f.read().decode("cp1251", "replace"))
+    out = []
+    for sect, o in ltx.items():
+        if not sect.startswith("object_") or sect.count("_") != 1 or "position" not in o:
+            continue
+        section = (ltx.get(sect + "_spawndata") or {}).get("name", "").strip()
+        try:
+            pos = [float(x) for x in o["position"].split(",")][:3]
+        except ValueError:
+            continue
+        if section and len(pos) == 3:
+            out.append(("item:" + section, 100000 + int(sect[7:]), pos, "", ""))
+    return out
+
+
+def missing_textures(files, name, has):
+    """the textures the built level (its shaders: "engine/tex1,tex2") and its level.details name that neither the
+    game's files nor the build's own have -> sorted list. The game stops on the first one (CRender::texture_load)"""
+    import struct
+    from ..details import _chunks, textures_of
+    want = set()
+    lv = files.get(f"levels/{name}/level")
+    sh = _chunks(lv).get(2) if lv else None
+    if sh and len(sh) >= 4:
+        for x in sh[4:].split(b"\0")[:struct.unpack_from("<I", sh, 0)[0]]:
+            t = x.decode("cp1251", "replace").partition("/")[2]
+            want.update(n.strip() for n in t.split(",") if n.strip())
+    if f"levels/{name}/level.details" in files:
+        want.update(textures_of(files[f"levels/{name}/level.details"]))
+    own = {k.lower() for k in files}
+    out = []
+    for t in sorted(want):
+        rel = t.replace("\\", "/").lower()
+        if rel.startswith("lmap#") or rel.startswith(f"levels/{name.lower()}/"):
+            continue                       # the level's own lightmaps and implicit maps: written with it
+        lvl = f"levels/{name.lower()}/{rel}.dds"     # the engine looks in the level's folder first ($level$)
+        if f"textures/{rel}.dds" in own or lvl in own or has(f"textures/{rel}.dds") or has(lvl):
+            continue
+        out.append(t)
+    return out
 
 
 def to_game(name, game_folder, converter, target=None, release=False, progress=None, indoor=True):

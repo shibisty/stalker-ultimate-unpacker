@@ -454,6 +454,10 @@ def build(read_raw, read_game, level_rel, level_dir, progress=None, lightmaps=Tr
                 break
 
     implicit_cache = {}
+    # [build_params] implicit: textures lit implicitly that have no _lm yet (terrain brought from another engine):
+    # baked here as xrLC does - <texture>_lm (lamps rgb + sun) and <texture> with the hemi in its alpha, in the level
+    make_implicit = {t.strip().lower() for t in str(lvl_opts.get("build_params", {}).get("implicit", "")).split(",")
+                     if t.strip()}
 
     def implicit(tex):
         """<texture>_lm in the game's textures: xrLC's implicit lighting (terrain) - that texture is the lightmap."""
@@ -481,10 +485,11 @@ def build(read_raw, read_game, level_rel, level_dir, progress=None, lightmaps=Tr
         if key not in surf_key:
             surf_key[key] = len(surfs)
             eng = (key[0] or "default").lower()
-            imp = eng not in LMAP_ENGINES and implicit(key[1])
+            bake_imp = eng not in LMAP_ENGINES and key[1].lower() in make_implicit and not implicit(key[1])
+            imp = eng not in LMAP_ENGINES and (implicit(key[1]) or bake_imp)
             surfs.append({"shader": key[0], "texture": key[1], "gamemtl": key[2], "collision": key[3], "rendering": key[4],
                           "lmap": lightmaps and eng in LMAP_ENGINES and not x.get("vertex", False),
-                          "implicit": imp, "shadow": key[5], "amb": key[8], "trans": key[9],
+                          "implicit": imp, "bake_implicit": bake_imp, "shadow": key[5], "amb": key[8], "trans": key[9],
                           # a decompiled surface ('default'): the original level's density of its texture
                           "density": base_dens.get(key[1].lower(), key[6]) if key[7] else key[6]})
         return surf_key[key]
@@ -661,6 +666,13 @@ def build(read_raw, read_game, level_rel, level_dir, progress=None, lightmaps=Tr
                                                        (base_read and base_read(level_dir + "level.gct"))) else "cs")
     LS = xl.Lights(sun_dir, lamps, _bp("hemi_quality", HEMI_QUALITY, int), _bp("sun_quality", SUN_QUALITY, int),
                    falloff=xrlc_game != "soc")
+    # [build_params] sky_scale: the sky dome's share of hemi (0: an underground level brought from another engine -
+    # no sky reaches it, its hemi is only the carried light; outer shells must not light up from above)
+    _sky = _bp("sky_scale", 1.0)
+    if _sky != 1.0:
+        LS.hemi_energy *= max(_sky, 0.0)
+        if _sky <= 0:
+            LS.hemi_dirs = LS.hemi_dirs[:1]          # nothing to gather: one ray instead of the dome
     jitter = _bp("lm_jitter", LM_JITTER, int)
     # ---- static light of lamps the level no longer has (static-only ones), carried from the original
     carry = None
@@ -722,7 +734,8 @@ def build(read_raw, read_game, level_rel, level_dir, progress=None, lightmaps=Tr
     if lm_idx:
         step(4, 7, "lightmaps")
         lm_files, lm_report = _lightmaps(batches, lm_idx, surfs, ppm, mesh, LS, old_shader_form(shaders),
-                                         level_dir, lambda f: step(4, 7, "lightmaps", f), jitter, carry)
+                                         level_dir, lambda f: step(4, 7, "lightmaps", f), jitter, carry,
+                                         _bp("lm_max_pages", 0, int))
         allP = [b["P"] for b in batches]
         allN = [b["N"] for b in batches]
         nv = 0
@@ -733,6 +746,10 @@ def build(read_raw, read_game, level_rel, level_dir, progress=None, lightmaps=Tr
         if surfs[b["surf"]]["implicit"]:
             b["UV2"] = b["UV"]
             b["lm"] = b["UV"]                    # marker: the texture's own _lm
+    if any(s_["bake_implicit"] for s_ in surfs):
+        step(4, 7, "implicit")
+        lm_files.update(_implicit_maps(batches, surfs, mesh, LS, carry, read_game, level_dir,
+                                       _bp("implicit_size", 512, int)))
     # ---- light per vertex
     step(4, 7, "light")
     P_all, N_all = np.concatenate(allP), np.concatenate(allN)
@@ -1086,7 +1103,8 @@ def old_shader_form(shaders):
     return "two"
 
 
-def _lightmaps(batches, lm_idx, surfs, ppm, mesh, LS, form, level_dir, progress=None, jitter=4, carry=None):
+def _lightmaps(batches, lm_idx, surfs, ppm, mesh, LS, form, level_dir, progress=None, jitter=4, carry=None,
+               max_pages=0):
     """Charts, groups, pages and baking for the lightmapped batches; they are replaced in place by their groups (each
     with "page" and "UV2"). -> ({file: bytes}, report)"""
     from . import lightmap as lm
@@ -1108,7 +1126,8 @@ def _lightmaps(batches, lm_idx, surfs, ppm, mesh, LS, form, level_dir, progress=
     # the density: the level's, lowered as a whole until the charts' boxes fill at most MAX_PAGES pages
     # (charts smaller than TINY texels at that density are lit per vertex, as xrLC does with small deflectors)
     exts = [[xy.reshape(-1, 2).max(0) - xy.reshape(-1, 2).min(0) for xy in xys] for _i, _ch, xys, _d in work]
-    target = lm.MAX_PAGES * lm.PAGE * lm.PAGE * 0.85
+    # ([build_params] lm_max_pages: more pages for a big level brought from another engine)
+    target = (max_pages if max_pages > 0 else lm.MAX_PAGES) * lm.PAGE * lm.PAGE * 0.85
     scale = 1.0
     for _ in range(8):
         tot = 0.0
@@ -1224,6 +1243,51 @@ def _lightmaps(batches, lm_idx, surfs, ppm, mesh, LS, form, level_dir, progress=
     return files, {"pages": len(pages), "charts": int(sum(len(g) for g in groups)), "groups": len(groups),
                    "vertex_lit_faces": int(sum(len(f) for f in vertex_lit.values())),
                    "scale": round(float(scale), 3), "ppm": round(float(ppm * scale), 2)}
+
+
+def _implicit_maps(batches, surfs, mesh, LS, carry, read_game, level_dir, size):
+    """xrLC's ImplicitLighting for the surfaces [build_params] implicit names: per texture, its faces lit at the
+    texels of a size x size map over their uv -> {level file: DDS}: <texture>_lm.dds (lamps rgb + sun) and
+    <texture>.dds (its colour with the hemi in the alpha); the game finds both in the level's folder first."""
+    from . import dds as dds_mod, dxt, lightmap as lm, xrlc_light as xl
+    by_tex = {}
+    for b in batches:
+        s = surfs[b["surf"]]
+        if s.get("bake_implicit"):
+            by_tex.setdefault(s["texture"], []).append(b)
+
+    def light(P, N, prog):
+        rgb_, sun_, hemi_ = xl.light_point(mesh, P, N, LS, progress=prog)
+        rgb_ *= 0.5
+        if carry is not None:
+            ca = carry.at(P, N)
+            rgb_ += ca[:, :3]
+            hemi_ = hemi_ + ca[:, 3]
+        return hemi_ * 0.5, sun_ * 0.5, rgb_
+    files = {}
+    for tex, bs in by_tex.items():
+        uv = np.concatenate([np.asarray(b["UV"], np.float64)[b["F"]] for b in bs])
+        C = np.concatenate([np.asarray(b["P"], np.float64)[b["F"]] for b in bs])
+        Nc = np.concatenate([np.asarray(b["N"], np.float64)[b["F"]] for b in bs])
+        lmap, hemi = lm.bake_implicit(size, uv, C, Nc, light)
+        t = tex.replace("\\", "/")
+        files[level_dir + t + "_lm.dds"] = lm.dds_bgra(lmap)
+        base = None
+        d = read_game("textures/" + t + ".dds")
+        if d:
+            try:
+                w, h, px, _i = dds_mod.decode(d)
+                img = np.frombuffer(px, np.uint8).reshape(h, w, 4)
+                yi = np.minimum(h - 1, (np.arange(size) * h) // size)
+                xi = np.minimum(w - 1, (np.arange(size) * w) // size)
+                base = np.ascontiguousarray(img[yi][:, xi])
+            except (ValueError, IndexError):
+                base = None
+        if base is None:
+            base = np.full((size, size, 4), 128, np.uint8)
+        base[..., 3] = hemi
+        files[level_dir + t + ".dds"] = dxt.dds_dxt5(base)
+    return files
 
 
 def e_big(e, d):

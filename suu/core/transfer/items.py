@@ -59,9 +59,11 @@ def pickups(placed):
     return out
 
 
-def add(allspawn, name, items, ai, ct, visuals=None, graph_pos=None):
+def add(allspawn, name, items, ai, ct, visuals=None, graph_pos=None, catalog=None):
     """allspawn bytes; items: [(cls, id, pos, model file, preset)] (pickups); ai: the level's LevelAI; ct: its cross
     table; visuals: {model file: "metro\\\\..."} of models written as OGF; graph_pos: {graph vertex: its position}.
+    catalog: a spawner.Catalog - a section the game's all.spawn never placed (a quest item) is made as the spawner
+    makes it: from an object of the same class, with the section's model.
     -> (bytes, report)"""
     from .. import spawn
     from ..spawner import all_spawn_next_id, append_all_spawn, make_packet, remove_all_spawn
@@ -69,7 +71,7 @@ def add(allspawn, name, items, ai, ct, visuals=None, graph_pos=None):
     prefix = f"suu_{name}_"
     objs = spawn.all_spawn(allspawn)
     old = [o["name"] for o in objs if o["name"].startswith(prefix) 
-           and not o["name"].startswith((prefix + "npc_", prefix + "lamp_", prefix + "fire_"))]
+           and not o["name"].startswith((prefix + "npc_", prefix + "lamp_", prefix + "fire_", prefix + "ladder_"))]
     if old:
         allspawn, _n = remove_all_spawn(allspawn, old)
         objs = spawn.all_spawn(allspawn)
@@ -84,7 +86,8 @@ def add(allspawn, name, items, ai, ct, visuals=None, graph_pos=None):
             rank = lambda s_: (0 if s_.endswith(("_weak", "_normal")) else 1, s_)  # noqa: E731 - plain kinds first
             sec = next((s_ for pre in sec for s_ in sorted((x for x in tpl if x.startswith(pre)), key=rank)), sec[0])
         t = tpl.get(sec)
-        if t is None:
+        entry = catalog.resolve(sec) if t is None and catalog is not None else None
+        if t is None and entry is None:
             missing[sec] = missing.get(sec, 0) + 1
             continue
         node = ai.vertex_id(np.asarray(pos, np.float32))
@@ -100,7 +103,10 @@ def add(allspawn, name, items, ai, ct, visuals=None, graph_pos=None):
         vis = None if sec.startswith(KEEP_VISUAL) or is_monster(cls) else visuals.get(f)
         nm = re.sub(r"[^0-9a-z_]+", "_", f"{prefix}{cls.split(':')[-1].split('|')[0].lower()}_{eid}")
         try:
-            pk, upd = make_packet(allspawn, t, sec, nm, tuple(pos), (0.0, 0.0, 0.0), sid + len(new), vis, refs)
+            if t is None:
+                pk, upd = catalog.build(entry, nm, tuple(pos), (0.0, 0.0, 0.0), sid + len(new), refs)
+            else:
+                pk, upd = make_packet(allspawn, t, sec, nm, tuple(pos), (0.0, 0.0, 0.0), sid + len(new), vis, refs)
         except Exception:  # noqa: BLE001 - a template the copier cannot read: that one is left out
             missing[sec] = missing.get(sec, 0) + 1
             continue

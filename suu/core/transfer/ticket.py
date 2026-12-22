@@ -4,7 +4,7 @@ cannot add a console command, so the way in is an item.
 
 What goes into gamedata (each file read from the game's current state first, so exports add up):
 * scripts/suu_metro.script - keeps a ticket of each level in the inventory (alife():create with the actor as
-  parent); on a drop it creates a level_changer under the actor through A-Life and rewrites its state packet
+  parent); levels() / go(sec) / back() / back_level() for other scripts (the PDA mod's travel tab); on a drop it creates a level_changer under the actor through A-Life and rewrites its state packet
   (CSE_ALifeObject, shape, restrictor type, CSE_ALifeLevelChanger: graph point, node, position, direction, level,
   point, silent mode), so the game changes the level itself; the changer is released after the change;
 * config(s)/misc/suu_metro.ltx - [suu_metro] tickets = ...; a section per ticket (an item's copy: hand radio or another
@@ -84,27 +84,65 @@ local function jump(gv, lv, pos, lname)
 	store("suu_lc_level", level.name())
 end
 
+-- for other scripts (the PDA's travel tab): the levels brought in, going there and back --------------------
+
+-- {{sec, level, title}} of every ticket
+function levels()
+	local ini = system_ini()
+	local out = {}
+	for _, s in ipairs(tickets()) do
+		local lname = ini:r_string(s, "suu_level")
+		local title = lname
+		if ini:line_exist(s, "inv_name") then title = game.translate_string(ini:r_string(s, "inv_name")) end
+		table.insert(out, { sec = s, level = lname, title = title })
+	end
+	return out
+end
+
+-- the level the actor came from (to go back to), or nil
+function back_level()
+	if db.actor == nil or get("suu_back_gv") == nil then return nil end
+	return get("suu_back_level")
+end
+
+-- to the level of a ticket section; the way back is where the actor stands now. -> true when the jump started
+function go(sec)
+	if db.actor == nil then return false end
+	local ini = system_ini()
+	if not ini:section_exist(sec) or not ini:line_exist(sec, "suu_level") then return false end
+	local target = ini:r_string(sec, "suu_level")
+	if level.name() == target then return false end
+	local actor = db.actor
+	local p = actor:position()
+	store("suu_back_gv", actor:game_vertex_id())
+	store("suu_back_lv", actor:level_vertex_id())
+	store("suu_back_x", p.x) store("suu_back_y", p.y) store("suu_back_z", p.z)
+	store("suu_back_level", level.name())
+	jump(ini:r_u32(sec, "suu_gv"), ini:r_u32(sec, "suu_lv"), ini:r_vector(sec, "suu_pos"), target)
+	return true
+end
+
+-- back to where the actor came from. -> true when the jump started
+function back()
+	if db.actor == nil then return false end
+	local gv = get("suu_back_gv")
+	if gv == nil or get("suu_back_level") == level.name() then return false end
+	jump(gv, get("suu_back_lv"), vector():set(get("suu_back_x"), get("suu_back_y"), get("suu_back_z")),
+		get("suu_back_level"))
+	return true
+end
+
 function on_drop(obj)
 	if obj == nil or db.actor == nil then return end
 	local s = obj:section()
 	if string.sub(s, 1, 11) ~= "suu_ticket_" then return end
-	local ini = system_ini()
-	local target = ini:r_string(s, "suu_level")
+	local target = system_ini():r_string(s, "suu_level")
 	local sobj = alife():object(obj:id())
 	if sobj then alife():release(sobj, true) end
-	local actor = db.actor
 	if level.name() == target then                         -- on that level: back to where the actor came from
-		local gv = get("suu_back_gv")
-		if gv == nil then return end
-		jump(gv, get("suu_back_lv"), vector():set(get("suu_back_x"), get("suu_back_y"), get("suu_back_z")),
-			get("suu_back_level"))
+		back()
 	else
-		local p = actor:position()
-		store("suu_back_gv", actor:game_vertex_id())
-		store("suu_back_lv", actor:level_vertex_id())
-		store("suu_back_x", p.x) store("suu_back_y", p.y) store("suu_back_z", p.z)
-		store("suu_back_level", level.name())
-		jump(ini:r_u32(s, "suu_gv"), ini:r_u32(s, "suu_lv"), ini:r_vector(s, "suu_pos"), target)
+		go(s)
 	end
 end
 

@@ -90,6 +90,7 @@ GRASS_DIST = 150.0     # metres: grass further away is not drawn (the game fades
 UPLOAD_SLICE = 8 << 20
 SPARE_V, SPARE_I = 1 << 18, 1 << 20     # room on the card for objects placed later (vertices, indices)
 from .glview_mime import PLACE_MIME  # noqa: E402 - a spawner / library row dragged onto the view
+from .glstream import StreamMixin  # noqa: E402 - a world loaded around the camera
 DXT = {"DXT1": (QOpenGLTexture.TextureFormat.RGBA_DXT1, 8), "DXT3": (QOpenGLTexture.TextureFormat.RGBA_DXT3, 16),
        "DXT5": (QOpenGLTexture.TextureFormat.RGBA_DXT5, 16)}
 
@@ -143,7 +144,7 @@ def _same_list(a, b):
     return len(a) == len(b) and all(x is y or x == y for x, y in zip(a, b))
 
 
-class GLView(QOpenGLWidget):
+class GLView(StreamMixin, QOpenGLWidget):
     eye = property(lambda s: s.cams[s.act].eye, lambda s, v: setattr(s.cams[s.act], "eye", QVector3D(v)))
     yaw = property(lambda s: s.cams[s.act].yaw, lambda s, v: setattr(s.cams[s.act], "yaw", v))
     pitch = property(lambda s: s.cams[s.act].pitch, lambda s, v: setattr(s.cams[s.act], "pitch", v))
@@ -1116,6 +1117,7 @@ class GLView(QOpenGLWidget):
 
     def set_prepared(self, prep, resolver=None, mode="orbit"):
         """GUI thread: a scene from prepare_scene. Buffers go to the card over several frames (see _upload)."""
+        self.stop_stream()
         self.resolver = resolver
         self.mode = mode
         self._scene = prep
@@ -1554,7 +1556,7 @@ class GLView(QOpenGLWidget):
                 a = w / h
                 proj.ortho(-cam.osize * a, cam.osize * a, -cam.osize, cam.osize, -far, far)
             else:
-                proj.perspective(60.0, w / h, 0.1, far)
+                proj.perspective(60.0, w / h, 0.1 if self.radius < 2000 else 0.5, far)
             view.lookAt(cam.eye, cam.eye + self._dir(cam), self._cam_up(cam))
         model = QMatrix4x4()
         model.scale(1, 1, -1)   # X-Ray is left-handed
@@ -1661,6 +1663,8 @@ class GLView(QOpenGLWidget):
             return
         if self._dirty or self._up or (self._scene is not None and not self._gpu and self._vbo is not None):
             self._upload()
+        if self._swap is not None:
+            self._swap_step()
         bg = QColor(theme.palette()["bg"])
         if self.mode == "fly" and self.lighting and not self.wire and self._gpu:
             bg = QColor(138, 158, 178)   # daylight sky behind a lit level
@@ -1741,6 +1745,8 @@ class GLView(QOpenGLWidget):
                 if not sel.any():
                     continue
                 starts, counts = b["starts"][sel], b["counts"][sel]
+            elif b.get("merged"):
+                starts, counts = b["starts"], b["counts"]
             else:
                 starts, counts = None, None
             tx = [None if plain else self._tex.get(n) for n in b["tex"]]
@@ -2279,7 +2285,7 @@ void main() {
         The instances get the next ids, their triangles go to the end of the arrays (new batches) and to the card
         into the room kept there; when the room runs out, the buffers are sent again. -> their ids."""
         sc_ = self._scene
-        if sc_ is None or not items:
+        if sc_ is None or not items or self.streaming:
             return []
         V0, I0 = len(sc_["v"]), len(sc_["i"])
         gx, gz, cell, nx, nz = sc_["grid"]
@@ -2315,7 +2321,7 @@ void main() {
                 tag = (m.get("shader") or "") + " " + (m.get("texture") or "")
                 if sc.HIDE_RE.search(tag):
                     continue
-                kind = 2 if sc.BLEND_RE.search(tag) else 1 if sc.AREF_RE.search(tag) else 0
+                kind = sc.kind_of(m, tag)
                 tint = None
                 if (m.get("shader") or "").startswith("$zone:"):
                     from ..core import zones as _z
@@ -3001,6 +3007,15 @@ void main() {
             self._paint_brush(qp, i)
             self._paint_cube(qp, i, rx + rw - CUBE_PX - 14, top + CUBE_PX + 6)
             self._paint_gizmo(qp, i)
+        if self._sstatus and rects:
+            rx, ry, rw, rh = rects[0]
+            fm = qp.fontMetrics()
+            box = QRectF(rx + 8, ry + rh - fm.height() - 40, fm.horizontalAdvance(self._sstatus) + 14, fm.height() + 6)
+            qp.setPen(Qt.PenStyle.NoPen)
+            qp.setBrush(QColor(20, 24, 28, 160))
+            qp.drawRoundedRect(box, 3, 3)
+            qp.setPen(QColor(232, 236, 240))
+            qp.drawText(box, Qt.AlignmentFlag.AlignCenter, self._sstatus)
         qp.end()
 
     def _paint_ways(self, qp, i):
@@ -3684,6 +3699,18 @@ void main() {
             t.setSingleShot(True)
             t.timeout.connect(self.hint.hide)
         t.start(1800)
+
+    def show_note(self, text, ms=15000):
+        """a message over the view (a file that would not open while this scene stays): gone after ms or a click"""
+        self.hint.setText(text + "   ✕")
+        self.hint.show()
+        t = getattr(self, "_hint_back", None)
+        if t is None:
+            t = self._hint_back = QTimer(self)
+            t.setSingleShot(True)
+            t.timeout.connect(self.hint.hide)
+        t.start(ms)
+        self.hint.mousePressEvent = lambda _e: self.hint.hide()
 
     @staticmethod
     def fly_key(e):

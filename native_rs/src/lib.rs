@@ -8,6 +8,8 @@ mod foura;
 mod geo;
 mod grass;
 mod near;
+mod dxt;
+mod kraken;
 mod particles;
 mod rng;
 
@@ -304,6 +306,24 @@ fn lz4_chain<'py>(py: Python<'py>, src: &[u8], size: usize) -> PyResult<Bound<'p
     Ok(pyo3::types::PyBytes::new(py, &r))
 }
 
+/// Oodle (Kraken) stream -> `size` bytes (Unreal Engine 5 IoStore / pak blocks)
+#[pyfunction]
+fn oodle<'py>(py: Python<'py>, src: &[u8], size: usize) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
+    let r = py
+        .allow_threads(|| kraken::decompress(src, size))
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    Ok(pyo3::types::PyBytes::new(py, &r))
+}
+
+/// DXT5 blocks of RGBA texels (n × 64 bytes, 16 texels each) -> n × 16 bytes (core/dxt.py's encoder, in parallel)
+#[pyfunction]
+fn dxt5<'py>(py: Python<'py>, blocks: &[u8]) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
+    let r = py
+        .allow_threads(|| dxt::encode(blocks))
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    Ok(pyo3::types::PyBytes::new(py, &r))
+}
+
 #[pymodule]
 fn suu_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(grass_place, m)?)?;
@@ -313,6 +333,8 @@ fn suu_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Near>()?;
     m.add_function(wrap_pyfunction!(quicklz, m)?)?;
     m.add_function(wrap_pyfunction!(lz4_chain, m)?)?;
-    m.add("VERSION", 6)?;
+    m.add_function(wrap_pyfunction!(oodle, m)?)?;
+    m.add_function(wrap_pyfunction!(dxt5, m)?)?;
+    m.add("VERSION", 8)?;
     Ok(())
 }

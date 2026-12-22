@@ -356,13 +356,40 @@ def place(ents, model_of, attach_of=None):
     """Objects in the world: model_of(visual file) -> model data (foura_model.read_model) or None;
     attach_of(model data, bone) -> 4x4 bind matrix of a bone / locator or None.
     -> [(entity, world 4x4 (row vector), file, preset)]; objects hanging on another one without a bone are left out"""
+    world = _world_of(ents, model_of, attach_of)
+    out = []
+    for e in ents:
+        if not e["visual"] or not e["pose"] or e["cls"] in SKIP or e["visual"].startswith("$"):
+            continue
+        w = world(e)
+        if w is None:
+            continue
+        f, _a, preset = e["visual"].lower().replace("\\", "/").partition("@")
+        out.append((e, w, f, preset))
+    return out
+
+
+def worlds(ents, model_of=None, attach_of=None):
+    """-> {entity id: world 4x4 (row vector)} of every entity that has a place (effects and lights too)"""
+    world = _world_of(ents, model_of, attach_of)
+    out = {}
+    for e in ents:
+        w = world(e)
+        if w is not None:
+            out[e["id"]] = w
+    return out
+
+
+def _world_of(ents, model_of, attach_of):
+    """world(entity) -> its world matrix or None: a root's pose; a child on a holder at its bone (attach_of), else
+    its own pose when it has one"""
     by_id = {e["id"]: e for e in ents}
-    worlds = {}
+    worlds_ = {}
 
     def world(e, depth=0):
         k = id(e)
-        if k in worlds:
-            return worlds[k]
+        if k in worlds_:
+            return worlds_[k]
         w = None
         if e["parent"] == 0xFFFF:
             w = _m(e["pose"]) if e["pose"] else None
@@ -378,18 +405,9 @@ def place(ents, model_of, attach_of=None):
                             w = _m(e["att_offset"] or np.eye(4).ravel()) @ b @ wp
                 elif e["pose"] and any(abs(v) > 1e-4 for v in e["pose"][12:15]):
                     w = _m(e["pose"])
-        worlds[k] = w
+        worlds_[k] = w
         return w
-    out = []
-    for e in ents:
-        if not e["visual"] or not e["pose"] or e["cls"] in SKIP or e["visual"].startswith("$"):
-            continue
-        w = world(e)
-        if w is None:
-            continue
-        f, _a, preset = e["visual"].lower().replace("\\", "/").partition("@")
-        out.append((e, w, f, preset))
-    return out
+    return world
 
 
 def attach_matrix(d, name):

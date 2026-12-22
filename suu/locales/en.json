@@ -610,5 +610,6 @@
  "da.models": "Models (rawdata/objects)",
  "da.overwrite": "Overwrite what is already there",
  "da.running": "Decompiling the game…",
- "da.done": "Done: {path}\n\nLevels: {l} ({le} failed)\nModels: {m} ({mk} already there, {ms} skipped)"
+ "da.done": "Done: {path}\n\nLevels: {l} ({le} failed)\nModels: {m} ({mk} already there, {ms} skipped)",
+ "view.back": "Click here to go back to “{name}”"
 }

@@ -31,12 +31,43 @@ def test_light_points_cover_big_faces():
     uv2 = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], np.float32)
     m = {"pos": pos, "nor": np.tile([0, 1, 0], (3, 1)).astype(np.float32), "uv2": uv2,
          "idx": np.array([[0, 1, 2]]), "lmap": foura_level.LMAP_NAME}
-    P, N, C, H = metro_scene.metro_light_points({"meshes": [m]}, lmap.tobytes())
-    assert len(P) >= 8 / metro_scene.metro_light_points.__defaults__[0] ** 2 * 0.9
-    lit = P[:, 0] > 2.0                                       # u = x / 4 > 0.5
-    assert np.allclose(C[lit, 0], 64 / 255 * metro_scene.CARRY_SCALE)
-    assert np.all(C[~lit & (P[:, 0] < 1.9), 0] == 0)
-    assert np.all(H == 0) and np.allclose(N[:, 1], 1)
+    P, N, C, H = metro_scene.metro_light_points({"meshes": [m]}, lmap.tobytes(), cap=100_000)
+    # Metro's own texels (every f-th each way to stay under the cap), all on the triangle
+    assert 0.5 * 100_000 <= len(P) <= 1.1 * 100_000
+    assert np.all(P[:, 0] >= -1e-3) and np.all(P[:, 2] >= -1e-3) and np.all(P[:, 0] + P[:, 2] <= 4 + 1e-3)
+    lit = P[:, 0] > 2.01                                      # u = x / 4 > 0.5
+    assert np.allclose(C[lit, 0], metro_scene.CARRY_RGB)      # the level's brightest is put at CARRY_RGB
+    assert np.allclose(H[lit], metro_scene.CARRY_HEMI)
+    assert np.all(C[P[:, 0] < 1.99, 0] == 0)
+    assert np.allclose(N[:, 1], 1)
+
+
+def test_unlit_triangles_left_out():
+    side = foura_level.LMAP_SIDE
+    lmap = np.full((side, side), 50, np.uint8)
+    pos = np.array([[0, 0, 0], [4, 0, 0], [0, 0, 4], [100, 0, 0], [200, 0, 0], [100, 0, 100]], np.float32)
+    uv2 = np.array([[0.0, 0.0], [0.01, 0.0], [0.0, 0.01], [0.5, 0.5], [0.5, 0.5], [0.5, 0.5]], np.float32)
+    m = {"pos": pos, "nor": np.tile([0, 1, 0], (6, 1)).astype(np.float32), "uv2": uv2,
+         "idx": np.array([[0, 1, 2], [3, 4, 5]]), "lmap": foura_level.LMAP_NAME}
+    assert list(metro_scene.unlit_triangles(m)) == [False, True]
+    P, _N, _C, _H = metro_scene.metro_light_points({"meshes": [m]}, lmap.tobytes())
+    assert len(P) and P[:, 0].max() <= 4 + 1e-3              # nothing on the unlit (huge) triangle
+
+
+def test_small_fires():
+    ents = [{"id": 1, "cls": "EFFECT", "parent": 0xFFFF, "pose": list(np.eye(4).ravel()[:12]) + [1, 2, 3, 1],
+             "fields": [("particles", "", "campfire\\svecha")], "visual": "", "att_bone": "", "att_offset": None},
+            {"id": 2, "cls": "EFFECT", "parent": 0xFFFF, "pose": list(np.eye(4).ravel()[:12]) + [1.1, 2, 3, 1],
+             "fields": [("particles", "", "campfire\\svecha")], "visual": "", "att_bone": "", "att_offset": None},
+            {"id": 3, "cls": "EFFECT", "parent": 0xFFFF, "pose": list(np.eye(4).ravel()[:12]) + [5, 0, 0, 1],
+             "fields": [("particles", "", "campfire\\svecha_kerosinka")], "visual": "", "att_bone": "",
+             "att_offset": None},
+            {"id": 4, "cls": "EFFECT", "parent": 0xFFFF, "pose": list(np.eye(4).ravel()[:12]) + [9, 0, 0, 1],
+             "fields": [("particles", "", "campfire\\zazgig")], "visual": "", "att_bone": "", "att_offset": None}]
+    out = metro_scene.small_fires_of(ents)
+    assert [o["kind"] for o in out] == ["candle", "lamp"]          # two candles within 0.3 m are one; a campfire is not
+    assert np.allclose(out[0]["pos"], [1, 2, 3])
+    assert metro_scene.fires_of(ents) == [[9.0, 0.0, 0.0]]
 
 
 def test_opaque_alpha(tmp_path, monkeypatch):

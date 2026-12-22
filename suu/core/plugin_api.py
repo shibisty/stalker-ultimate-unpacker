@@ -39,6 +39,10 @@ class GamePlugin:
     locales = {}             # language -> {key: text}: merged into the program's (ui/i18n.py)
     level_prefix = ""        # the default S.T.A.L.K.E.R. level name starts with it: "metro_"
     editor_keys = "mx"       # locale keys of the Editor dialog's title and text: <keys>.title, <keys>.info
+    model_exts = ()          # file extensions (lower case, with the dot) the model view opens through load_model
+    # more choices of the Editor dialog: [{"key", "label" (locale key), "choices": [(value, label locale key or text)],
+    # "default"}]; to_sdk then gets options={key: value, "center": the camera (X-Ray axes) or None}
+    editor_options = ()
 
     # ---- files
     def mount(self, root):
@@ -97,7 +101,8 @@ class GamePlugin:
 
     def to_sdk(self, handle, node, vfs, name, game_folder, target, progress, source):
         """the level as an SDK scene of the game in game_folder: core.transfer.to_sdk(name, game_folder,
-        converter, target, progress, indoor, source) with the plugin's converter. -> its report"""
+        converter, target, progress, indoor, source) with the plugin's converter. -> its report. A plugin with
+        editor_options takes them as one more keyword argument: options"""
         raise NotImplementedError
 
 

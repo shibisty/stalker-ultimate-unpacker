@@ -239,3 +239,57 @@ def add_fires(allspawn, level, fires, ai, ct, graph_pos=None):
     if new:
         allspawn = append_all_spawn(allspawn, new)
     return allspawn, {"fires": len(new), "removed": len(old), "skipped": skipped, "template": tpl["name"]}
+
+
+def add_ladders(allspawn, level, ladders, ai, ct, graph_pos=None):
+    """Ladders as the game's climable objects (CSE_ALifeObjectClimable: a box; the engine takes its longest side as
+    the ladder's axis, the thinnest as the normal, towards the climber): copies of one of the game's own, with
+    the box and the turn of ours. ladders: [{"pos", "i", "j", "k", "half"}] (the box's axes in the world, half sizes
+    along them, m). Earlier ones (suu_<level>_ladder_*) go first. -> (bytes, report)"""
+    import struct
+    from .. import spawn, spawn_schema as ss
+    from ..spawner import all_spawn_next_id, append_all_spawn, make_packet, remove_all_spawn
+    from ..xform import matrix_hpb
+    prefix = f"suu_{level}_ladder_"
+    objs = spawn.all_spawn(allspawn)
+    old = [o["name"] for o in objs if o["name"].startswith(prefix)]
+    if old:
+        allspawn, _n = remove_all_spawn(allspawn, old)
+        objs = spawn.all_spawn(allspawn)
+    tpl = next((o for o in objs if "climable" in o["section"]), None)
+    if tpl is None:
+        return allspawn, {"ladders": 0, "error": "no climable object in all.spawn to copy"}
+    sid = all_spawn_next_id(allspawn)
+    new, skipped = [], 0
+    for k, ld in enumerate(ladders):
+        pos = np.asarray(ld["pos"], np.float32)
+        R = np.array([ld["i"], ld["j"], ld["k"]], np.float64)
+        R /= np.maximum(np.linalg.norm(R, axis=1), 1e-9)[:, None]
+        half = [float(h) for h in ld["half"]]
+        foot = pos - (R[1] * half[1]).astype(np.float32)
+        node = ai.vertex_id(foot)
+        if node < 0:
+            node = ai.nearest_vertex(foot, 20.0)
+        if node < 0:
+            skipped += 1
+            continue
+        gv, dist = int(ct.cells["g"][node]), float(ct.cells["d"][node])
+        if dist > 1e6 and graph_pos and gv in graph_pos:
+            dist = float(np.linalg.norm(np.asarray(graph_pos[gv]) - pos))
+        h, p_, b = matrix_hpb(R)
+        try:
+            pk, upd = make_packet(allspawn, tpl, tpl["section"], f"{prefix}{k}", tuple(float(x) for x in pos),
+                                  (float(p_), float(h), float(b)), sid + len(new), None,
+                                  (gv, min(dist, 1000.0), int(node)))
+            _c, _v, _sh, ex = ss.classify(pk, 0, len(pk), tpl["section"])
+            rec = next(r_ for r_ in ex.get("shapes_at", []) if r_["type"] == 1)
+            buf = bytearray(pk)
+            struct.pack_into("<12f", buf, rec["at"], half[0], 0, 0, 0, half[1], 0, 0, 0, half[2], 0, 0, 0)
+            pk = bytes(buf)
+        except Exception:  # noqa: BLE001 - that one is left out
+            skipped += 1
+            continue
+        new.append((pk, upd))
+    if new:
+        allspawn = append_all_spawn(allspawn, new)
+    return allspawn, {"ladders": len(new), "removed": len(old), "skipped": skipped, "template": tpl["name"]}

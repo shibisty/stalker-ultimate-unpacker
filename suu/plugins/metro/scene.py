@@ -146,20 +146,44 @@ def convert(read, level_dir, name, out_raw, out_gamedata, game_read, progress=No
     surf_of, gsurf = {}, []
     P, N, UV, F, TS = [], [], [], [], []
     base = 0
+    report["unlit_tris"] = 0
+    # Metro's own lightmap density per surface (its texels per square metre): xrLC gets the lightmap shader nearest
+    # to it (default 1, default_lm05, _lm03, _lm01 of 10 px/m) - the ground of a surface level was lit at about
+    # 2.5 px/m, and the same 10 px/m everywhere did not fit the pages (l00_intro: the whole level at 0.8 px/m)
+    acc = {}
+    for m in r["meshes"]:
+        if m.get("lmap") != foura_level.LMAP_NAME:
+            continue
+        eng = _engine(m["shader"], STATIC_SHADERS) or "default"
+        k = (eng, m["texture"].lower(), m.get("material", ""))
+        tx, ar = lightmap_texels(m)
+        a0 = acc.setdefault(k, [0.0, 0.0])
+        a0[0] += tx
+        a0[1] += ar
+    lm_density = {k: float(np.sqrt(t / a) / LM_PPM) for k, (t, a) in acc.items() if a > 1.0 and t > 0}
     for m in r["meshes"]:
         eng = _engine(m["shader"], STATIC_SHADERS) or "default"
-        key = (eng, m["texture"].lower(), m.get("material", ""))
-        if key not in surf_of:
-            surf_of[key] = len(gsurf)
-            gsurf.append({"shader": eng, "texture": tex_name(m["texture"]),
-                          "xrlc": _pick_xrlc(lib, "wallmark" not in eng, eng != "default" and "aref" not in eng),
-                          "gamemtl": material_of(m.get("material", ""), mtl_names), "two_sided": False})
-            tex.use(m["texture"], eng != "default")
+        # Metro leaves some triangles out of its lightmap (their UV2 is one point: outer shells of a level, rails,
+        # bolts, the huge ground planes around the surface levels): they are lit per vertex, taking no lightmap space
+        unlit = unlit_triangles(m)
+        sids = []
+        for vl in (False, True):
+            key = (eng, m["texture"].lower(), m.get("material", ""), vl)
+            if key not in surf_of:
+                surf_of[key] = len(gsurf)
+                xr = _pick_xrlc(lib, "wallmark" not in eng, vl or (eng != "default" and "aref" not in eng))
+                if not vl and eng == "default" and xr == "default":
+                    xr = lm_shader(lib, lm_density.get(key[:3], 1.0))
+                gsurf.append({"shader": eng, "texture": tex_name(m["texture"]), "xrlc": xr,
+                              "gamemtl": material_of(m.get("material", ""), mtl_names), "two_sided": False})
+                tex.use(m["texture"], eng != "default")
+            sids.append(surf_of[key])
         P.append(m["pos"])
         N.append(m["nor"])
         UV.append(m["uv"])
         F.append(np.asarray(m["idx"], np.int64) + base)
-        TS.append(np.full(len(m["idx"]), surf_of[key], np.int32))
+        TS.append(np.where(unlit, sids[1], sids[0]).astype(np.int32))
+        report["unlit_tris"] += int(unlit.sum())
         base += len(m["pos"])
     step(1, 5, "objects")
     if P:
@@ -198,6 +222,7 @@ def convert(read, level_dir, name, out_raw, out_gamedata, game_read, progress=No
     step(2, 5, "props")
     lb = read(level_dir + "/level.bin")
     lamps, ents = [], []
+    model_of_ = None
     if lb is not None:
         cache = {}
 
@@ -225,6 +250,7 @@ def convert(read, level_dir, name, out_raw, out_gamedata, game_read, progress=No
                 except (ValueError, struct.error):
                     named = None
         lamps = lamps_of(placed, model_of, named, ents)
+        model_of_ = model_of
         # pickups (ammo, medkits, filters, weapons): their models as rigid OGF for the game's items
         from ...core.transfer import items as metro_spawn
         from ...core import ogf_write
@@ -307,6 +333,11 @@ def convert(read, level_dir, name, out_raw, out_gamedata, game_read, progress=No
     os.makedirs(lvl_dir, exist_ok=True)
     lvl = sdk.level_ltx(name, g)
     lvl.w("build_params", "xrlc", "soc" if target == "soc" else "cs")
+    report["outdoor"] = outdoor = is_outdoor(r)
+    if not outdoor:
+        lvl.w("build_params", "sky_scale", 0)          # underground: no sky light, hemi is Metro's carried light
+    else:
+        lvl.w("build_params", "lm_max_pages", OUTDOOR_PAGES)
     with open(os.path.join(out_raw, "levels", name + ".level"), "wb") as f:
         f.write(lvl.bytes())
     # Metro's baked light, carried into ours by the build (xrlc.CARRY_FILE)
@@ -351,6 +382,31 @@ def convert(read, level_dir, name, out_raw, out_gamedata, game_read, progress=No
     S.w("main", "objects_count", 1)
     S.w("main", "version", 0)
     S.w("main", "flags", 0)
+    small = small_fires_of(ents, model_of_) if ents else []
+    plib = game_read("particles.xr") or b""
+    Ps = sdk.part_ltx(g)
+    nps = 0
+    for sf in small:
+        for ref in SMALL_FIRE_KINDS[sf["kind"]]["particles"]:
+            if ref.encode("cp1251") + b"\0" not in plib:
+                continue
+            dp.particle_object(Ps, f"object_{nps}", f"metro_{sf['kind']}_{nps}", ref, sf["pos"])
+            nps += 1
+        lt = SMALL_FIRE_KINDS[sf["kind"]].get("lamp")
+        if lt:
+            lamps.append(dict(lt, name=f"{sf['kind']}_{len(lamps)}", pos=np.asarray(sf["pos"], np.float64) +
+                              np.array([0.0, 0.05, 0.0]), named=False))
+    Ps.w("main", "objects_count", nps)
+    Ps.w("main", "version", 0)
+    Ps.w("main", "flags", 0)
+    psp = os.path.join(lvl_dir, "ps.part")
+    if nps:
+        with open(psp, "wb") as f:
+            f.write(Ps.bytes())
+    elif os.path.isfile(psp):
+        os.remove(psp)
+    report["small_fires"] = len(small)
+    report["particles"] = nps
     Lt = sdk.part_ltx(g)
     for k, lp in enumerate(lamps):
         # run-time lamps only: their static light is in Metro's lightmap, which the build carries
@@ -371,7 +427,8 @@ def convert(read, level_dir, name, out_raw, out_gamedata, game_read, progress=No
         json.dump({"start": report.get("start"), "seeds": report.get("seeds", []),
                    "pickups": report.get("pickups", []), "pickup_visuals": report.get("pickup_visuals", {}),
                    "people": report.get("people", []), "people_visuals": report.get("people_visuals", {}),
-                   "lamps": report.get("lamp_points", []), "fires": report.get("fires", [])}, f)
+                   "lamps": report.get("lamp_points", []), "fires": report.get("fires", []),
+                   "indoor": not report.get("outdoor", False)}, f)
     for fn, L in (("scene_object.part", part), ("sector.part", S), ("light.part", Lt)):
         with open(os.path.join(lvl_dir, fn), "wb") as f:
             f.write(L.bytes())
@@ -541,7 +598,130 @@ def lamps_of(placed, model_of, named=None, ents=()):
 
 
 # Metro's campfires: effects whose particles are a fire on the ground (not a lamp's glow, a candle, a cigarette)
-FIRE_PARTICLES = r"campfire\\(zazgig|campfire|small_koster|koster)|fireplace\\(fire|barrelfire)"
+FIRE_PARTICLES = r"campfire\\(zazgig|campfire|small_koster|koster|campfire_frost)|fireplace\\(fire|fireplace|firebig|barrelfire)\b"
+
+
+# small flames: candles, kerosene and carbide lamps, lanterns, cigarettes -> the target game's small flame (SoC's gas
+# lamp flame: an animated fire sprite that does not run out) and a small flickering lamp (the campfire's koster)
+SMALL_FIRES = [("cigarette", r"sigaret"),
+               ("candle", r"campfire\\svecha$|light\\svecha|candle"),
+               ("lamp", r"svecha_kerosinka|kerosin|carbid|fonar_glow|campfire\\glow$|campfire\\fonar")]
+_FLAME = "explosions\\group_items\\gas_light_flame_00"
+_GLOW = "explosions\\group_items\\gas_light_glow_00"
+SMALL_FIRE_KINDS = {
+    "candle": {"particles": (_FLAME,), "lamp": {"color": (1.0, 0.62, 0.3), "brightness": 0.55, "range": 2.5,
+                                                 "anim": "koster"}},
+    "lamp": {"particles": (_FLAME, _GLOW), "lamp": {"color": (1.0, 0.7, 0.38), "brightness": 0.8, "range": 4.0,
+                                                     "anim": "koster"}},
+    "cigarette": {"particles": (_GLOW,)}}
+SMALL_FIRE_MERGE = 0.3       # flames closer than this (metres) are one
+
+
+def small_fires_of(ents, model_of=None):
+    """-> [{"kind", "pos"}] of the level's small flames: EFFECT / NPC_FX entities with a candle's, a lamp's or a
+    cigarette's particles, placed through their parents (a candle on a table); those on people or monsters (a
+    cigarette in a hand) are left out - the game's characters are its own"""
+    by_id = {e["id"]: e for e in ents}
+    W = foura_objects.worlds(ents, model_of, foura_objects.attach_matrix if model_of else None)
+    out = []
+    for e in ents:
+        if e["cls"] not in ("EFFECT", "NPC_FX", "PARTICLES"):
+            continue
+        strs = foura_objects.raw_strings(e)
+        if any(re.search(FIRE_PARTICLES, t, re.I) for t in strs):
+            continue                                   # a campfire (fires_of)
+        kind = next((k for k, rx in SMALL_FIRES if any(re.search(rx, t, re.I) for t in strs)), None)
+        if kind is None:
+            continue
+        if model_of is not None and _on_creature(e, by_id, model_of):
+            continue
+        w = W.get(e["id"])
+        if w is None:
+            continue
+        p = [float(v) for v in np.asarray(w)[3, :3]]
+        if any(o["kind"] == kind and np.linalg.norm(np.subtract(o["pos"], p)) < SMALL_FIRE_MERGE for o in out):
+            continue
+        out.append({"kind": kind, "pos": p})
+    return out
+
+
+def unlit_triangles(m):
+    """triangles Metro left out of its lightmap: their lightmap UV has no area (all three on one texel) -> bool"""
+    side = foura_level.LMAP_SIDE
+    U = np.asarray(m["uv2"], np.float64)[np.asarray(m["idx"]).reshape(-1, 3)] * side
+    a = 0.5 * np.abs((U[:, 1, 0] - U[:, 0, 0]) * (U[:, 2, 1] - U[:, 0, 1]) -
+                     (U[:, 2, 0] - U[:, 0, 0]) * (U[:, 1, 1] - U[:, 0, 1]))
+    return a < 1e-3
+
+
+LM_PPM = 10.0                # the build's light_pixel_per_meter (the .level's default)
+LM_SHADERS = (("default", 1.0), ("def_shaders\\default_lm05", 0.5), ("def_shaders\\default_lm03", 0.3),
+              ("def_shaders\\default_lm01", 0.1))
+
+
+def lightmap_texels(m):
+    """(Metro's lightmap texels, square metres) of a mesh's lit triangles"""
+    side = foura_level.LMAP_SIDE
+    idx = np.asarray(m["idx"]).reshape(-1, 3)
+    ok = ~unlit_triangles(m)
+    if not ok.any():
+        return 0.0, 0.0
+    P = np.asarray(m["pos"], np.float64)[idx[ok]]
+    U = np.asarray(m["uv2"], np.float64)[idx[ok]] * side
+    ar = 0.5 * np.linalg.norm(np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0]), axis=1).sum()
+    tx = 0.5 * np.abs((U[:, 1, 0] - U[:, 0, 0]) * (U[:, 2, 1] - U[:, 0, 1]) -
+                      (U[:, 2, 0] - U[:, 0, 0]) * (U[:, 1, 1] - U[:, 0, 1])).sum()
+    return float(tx), float(ar)
+
+
+def lm_shader(lib, density):
+    """the xrLC shader of plain lightmapped geometry whose lightmap density is nearest to `density` (log scale)"""
+    names = {s["name"].lower() for s in lib}
+    have = [(n, d) for n, d in LM_SHADERS if n in names]
+    if not have:
+        return "default"
+    return min(have, key=lambda nd: abs(np.log(max(density, 0.01)) - np.log(nd[1])))[0]
+
+
+OUTDOOR_OPEN = 0.1           # a level is on the surface when this share of its lit floors sees the sky
+OUTDOOR_PAGES = 12           # lightmap pages a surface level may take (lm_max_pages; xrLC's default is 6)
+
+
+def is_outdoor(r, samples=3000):
+    """does the sky reach the level: rays straight up from points of its lightmapped upward faces (area-weighted)
+    leave it without a hit; an underground level's floors all have a ceiling (its outer shells and the ground
+    planes around a surface level are not lightmapped, so they do not count)"""
+    from ...core import raycast
+    Ps, Fs, cand = [], [], []
+    base = 0
+    for m in r["meshes"]:
+        idx = np.asarray(m["idx"]).reshape(-1, 3)
+        Ps.append(np.asarray(m["pos"], np.float32))
+        Fs.append(idx + base)
+        if m.get("lmap") == foura_level.LMAP_NAME:
+            ok = ~unlit_triangles(m)
+            cand.append(idx[ok] + base)
+        base += len(m["pos"])
+    if not Ps or not cand:
+        return False
+    V, F = np.concatenate(Ps), np.concatenate(Fs).astype(np.uint32)
+    C = np.concatenate(cand)
+    T = V[C].astype(np.float64)
+    n = np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0])
+    a = np.linalg.norm(n, axis=1)
+    up = (n[:, 1] / np.maximum(a, 1e-12)) > 0.7
+    if not up.any():
+        return False
+    T, a = T[up], a[up]
+    rng = np.random.default_rng(3)
+    k = rng.choice(len(T), size=min(samples, len(T) * 4), p=a / a.sum())
+    b1, b2 = rng.random(len(k)), rng.random(len(k))
+    fl = b1 + b2 > 1
+    b1[fl], b2[fl] = 1 - b1[fl], 1 - b2[fl]
+    o = T[k, 0] * (1 - b1 - b2)[:, None] + T[k, 1] * b1[:, None] + T[k, 2] * b2[:, None] + [0, 0.05, 0]
+    mesh = raycast.Mesh(V, F)
+    t, _id = mesh.cast(o, np.tile([0.0, 1.0, 0.0], (len(o), 1)), 2000.0, raycast.ANY)
+    return float((t < 0).mean()) >= OUTDOOR_OPEN
 
 
 def fires_of(ents):
@@ -571,38 +751,77 @@ def ground_points(ents):
     return start, seeds
 
 
-def metro_light_points(r, lmap, spacing=0.22, scale=CARRY_SCALE, cap=4_000_000):
-    """Metro's baked light (level.lmap_pc) at points spread over the level's triangles, about one per spacing^2
-    (the carry hands a texel the light of a point within static_carry.CELL) -> (pos, nor, rgb, hemi):
-    grey rgb and hemi, scaled by the level's 99th percentile (CARRY_RGB, CARRY_HEMI)."""
+def metro_light_points(r, lmap, scale=CARRY_SCALE, cap=4_000_000, chunk=200_000):
+    """Metro's baked light (level.lmap_pc) at its own texels: every lightmap texel a lit triangle covers becomes a
+    point at that place of the triangle (every f-th texel each way when the level would give more than cap points),
+    so a texel of our build takes the light of the nearest of Metro's texels (static_carry) - exactly as Metro has it
+    there, not the light of a random point near it. Triangles too small for a texel give one at their centre;
+    triangles Metro left unlit (unlit_triangles) give none. -> (pos, nor, rgb, hemi): grey rgb and hemi, scaled by
+    the level's 99th percentile (CARRY_RGB, CARRY_HEMI)."""
     side = foura_level.LMAP_SIDE
     if lmap is None or len(lmap) != side * side:
         return None
     img = np.frombuffer(lmap, np.uint8).reshape(side, side)
-    rng = np.random.default_rng(7)
-    tris = [(m["pos"][m["idx"]], m["nor"][m["idx"]], m["uv2"][m["idx"]]) for m in r["meshes"]
-            if m.get("lmap") == foura_level.LMAP_NAME and len(m["idx"])]
+    tris = []
+    for m in r["meshes"]:
+        if m.get("lmap") != foura_level.LMAP_NAME or not len(m["idx"]):
+            continue
+        idx = np.asarray(m["idx"]).reshape(-1, 3)
+        ok = ~unlit_triangles(m)
+        if ok.any():
+            i = idx[ok]
+            tris.append((m["pos"][i], m["nor"][i], m["uv2"][i]))
     if not tris:
         return None
     TP = np.concatenate([t[0] for t in tris]).astype(np.float64)
     TN = np.concatenate([t[1] for t in tris]).astype(np.float64)
-    TU = np.concatenate([t[2] for t in tris]).astype(np.float64)
-    area = 0.5 * np.linalg.norm(np.cross(TP[:, 1] - TP[:, 0], TP[:, 2] - TP[:, 0]), axis=1)
-    n = np.clip(np.ceil(area / spacing ** 2), 1, 2000).astype(np.int64)
-    if n.sum() > cap:
-        n = np.maximum(1, (n * cap / n.sum()).astype(np.int64))
-    t = np.repeat(np.arange(len(TP)), n)
-    a, b = rng.random(len(t)), rng.random(len(t))
-    flip = a + b > 1
-    a[flip], b[flip] = 1 - a[flip], 1 - b[flip]
-    w = np.stack([1 - a - b, a, b], 1)[:, :, None]
-    pos = (TP[t] * w).sum(1)
-    nor = (TN[t] * w).sum(1)
+    TU = np.concatenate([t[2] for t in tris]).astype(np.float64) * side - 0.5      # texel centres at integers
+    e1, e2 = TU[:, 1] - TU[:, 0], TU[:, 2] - TU[:, 0]
+    det = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
+    f = max(1, int(np.ceil(np.sqrt(0.5 * np.abs(det).sum() / cap))))           # texel stride
+    G = TU / f
+    lo = np.ceil(G.min(1) - 1e-6).astype(np.int64)
+    hi = np.floor(G.max(1) + 1e-6).astype(np.int64)
+    nx, ny = np.maximum(hi[:, 0] - lo[:, 0] + 1, 0), np.maximum(hi[:, 1] - lo[:, 1] + 1, 0)
+    cnt = nx * ny
+    P_, N_, X_, Y_ = [], [], [], []
+    covered = np.zeros(len(TP), bool)
+    starts = np.r_[0, np.cumsum(cnt)]
+    t0 = 0
+    while t0 < len(TP):                                  # triangles in chunks of about `chunk` candidate texels
+        t1 = int(np.searchsorted(starts, starts[t0] + chunk, "right"))
+        t1 = min(max(t1 - 1, t0 + 1), len(TP))
+        sel = np.arange(t0, t1)
+        c = cnt[sel]
+        tri = np.repeat(sel, c)
+        if len(tri):
+            k = np.arange(len(tri)) - np.repeat(starts[sel] - starts[t0], c)
+            gx = lo[tri, 0] + k % np.maximum(nx[tri], 1)
+            gy = lo[tri, 1] + k // np.maximum(nx[tri], 1)
+            px, py = gx * f - TU[tri, 0, 0], gy * f - TU[tri, 0, 1]
+            d = det[tri]
+            dd = np.where(np.abs(d) > 1e-12, d, 1.0)
+            b1 = (px * e2[tri, 1] - py * e2[tri, 0]) / dd
+            b2 = (e1[tri, 0] * py - e1[tri, 1] * px) / dd
+            inside = (np.abs(d) > 1e-12) & (b1 >= -1e-4) & (b2 >= -1e-4) & (b1 + b2 <= 1 + 1e-4)
+            tri, b1, b2, gx, gy = tri[inside], b1[inside], b2[inside], gx[inside], gy[inside]
+            w0 = 1 - b1 - b2
+            P_.append(TP[tri, 0] * w0[:, None] + TP[tri, 1] * b1[:, None] + TP[tri, 2] * b2[:, None])
+            N_.append(TN[tri, 0] * w0[:, None] + TN[tri, 1] * b1[:, None] + TN[tri, 2] * b2[:, None])
+            X_.append(np.clip(gx * f, 0, side - 1))
+            Y_.append(np.clip(gy * f, 0, side - 1))
+            covered[tri] = True
+        t0 = t1
+    miss = np.nonzero(~covered)[0]                        # too small for a texel: one point at the centre
+    if len(miss):
+        P_.append(TP[miss].mean(1))
+        N_.append(TN[miss].mean(1))
+        cu = TU[miss].mean(1) + 0.5
+        X_.append(np.clip(cu[:, 0].astype(np.int64), 0, side - 1))
+        Y_.append(np.clip(cu[:, 1].astype(np.int64), 0, side - 1))
+    pos, nor = np.concatenate(P_), np.concatenate(N_)
     nor /= np.maximum(np.linalg.norm(nor, axis=1, keepdims=True), 1e-9)
-    uv = (TU[t] * w).sum(1)
-    x = np.clip((uv[:, 0] * side).astype(np.int64), 0, side - 1)
-    y = np.clip((uv[:, 1] * side).astype(np.int64), 0, side - 1)
-    raw = img[y, x].astype(np.float64)
+    raw = img[np.concatenate(Y_), np.concatenate(X_)].astype(np.float64)
     lit = raw[raw > 0]
     top = float(np.percentile(lit, 99)) if len(lit) > 100 else 0.0
     if top > 0:
@@ -612,7 +831,6 @@ def metro_light_points(r, lmap, spacing=0.22, scale=CARRY_SCALE, cap=4_000_000):
         rgb = np.clip(raw / 255 * scale, 0, 1)
         hemi = np.zeros(len(raw))
     return pos, nor, np.repeat(rgb[:, None], 3, 1), hemi
-
 
 
 def to_sdk(read, level_dir, name, game_folder, target=None, progress=None, read_original=None, source=None):

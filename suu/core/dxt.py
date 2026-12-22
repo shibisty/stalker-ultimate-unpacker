@@ -65,8 +65,11 @@ def _encode(blk):
 
 
 def encode_dxt5(img):
-    """(h, w, 4) RGBA uint8 -> DXT5 blocks bytes"""
+    """(h, w, 4) RGBA uint8 -> DXT5 blocks bytes (native_rs dxt.rs when built: the same encoder, in parallel)"""
     b = _blocks(np.ascontiguousarray(img, np.uint8))
+    from .fast import native
+    if native is not None and hasattr(native, "dxt5"):
+        return native.dxt5(np.ascontiguousarray(b).tobytes())
     return b"".join(_encode(b[i:i + CHUNK]).tobytes() for i in range(0, len(b), CHUNK))
 
 

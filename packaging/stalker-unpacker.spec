@@ -15,10 +15,13 @@ a = Analysis(
     binaries=[(os.path.join(ROOT, "suu", "core", "native", f), "suu/core/native")
               for f in os.listdir(os.path.join(ROOT, "suu", "core", "native")) if f.endswith((".dll", ".so", ".dylib", ".pyd", ".ptx"))],
     datas=[(os.path.join(ROOT, "suu", "locales"), "suu/locales"),
-           (os.path.join(ROOT, "resources", "icons", "app.png"), "resources/icons")] +
+           (os.path.join(ROOT, "resources", "icons", "app.png"), "resources/icons"),
+           # game plugins as files: the plugin registry lists suu/plugins/ and imports from there; their data
+           # (the S.T.A.L.K.E.R. 2 class schema...) comes along
+           (os.path.join(ROOT, "suu", "plugins"), "suu/plugins")] +
           [(os.path.join(ROOT, "docs", f), "docs") for f in os.listdir(os.path.join(ROOT, "docs")) if f.endswith(".md")] +
           [(os.path.join(ROOT, f), ".") for f in ("README.md", "README.ru.md")],
-    hiddenimports=["PyQt6.Qsci", "PyQt6.QtOpenGL", "PyQt6.QtOpenGLWidgets", "PyQt6.QtMultimedia", "lzallright", "py7zr", "rarfile"],
+    hiddenimports=["PyQt6.Qsci", "PyQt6.QtOpenGL", "PyQt6.QtOpenGLWidgets", "PyQt6.QtMultimedia", "lzallright", "py7zr", "rarfile", "lz4.block", "zstandard"],
     excludes=["tkinter", "matplotlib", "scipy", "pandas", "PIL", "IPython", "pytest",
               "PyQt6.QtWebEngineCore", "PyQt6.QtWebEngineWidgets", "PyQt6.QtQml", "PyQt6.QtQuick", "PyQt6.QtQuick3D",
               "PyQt6.QtBluetooth", "PyQt6.QtNfc", "PyQt6.QtSensors", "PyQt6.QtSerialPort", "PyQt6.QtPositioning",

@@ -2,6 +2,7 @@
 (level.cform). The engine places details at display time (CDetailManager): a jittered point grid, the model is
 chosen by the interpolated density with ordered dithering, the height comes from a ray down onto the collision,
 yaw and scale are random. The same rules are used here (the random numbers themselves differ)."""
+import re
 import struct
 
 import numpy as np
@@ -267,3 +268,161 @@ def _meshes(models, obj, px, py, pz, rng, nobj, candidates, keep):
                        "shader": mdl["shader"] + " details", "light": light, "sun": np.full(n * nvm, 150, np.uint8), "grass": True})
     return meshes, {"models": nobj, "items": int(len(obj)), "candidates": candidates, "keep": keep,
                     "tris": sum(len(m["idx"]) for m in meshes)}
+
+
+# ---------------------------------------------------------------- writing: grass of other games -> level.details
+CANDIDATES = (int(np.ceil(SLOT / DENSITY)) + 1) ** 2   # the engine's points in a 2 x 2 m slot (0..d_size both ways)
+DETAIL_SHADER = "details\\blend"
+
+
+def dm_bytes(shader, texture, smin, smax, P, UV, F):
+    """one detail model (a chunk of level.details): shader, texture, scale range, vertices (x y z u v), u16 faces"""
+    b = shader.encode("cp1251") + b"\0" + texture.encode("cp1251") + b"\0"
+    b += struct.pack("<IffII", 0, float(smin), float(smax), len(P), F.size)
+    v = np.zeros((len(P), 5), np.float32)
+    v[:, :3], v[:, 3:] = P, UV
+    return b + v.tobytes() + np.asarray(F).reshape(-1).astype("<u2").tobytes()
+
+
+def _wchunk(cid, data):
+    return struct.pack("<II", cid, len(data)) + data
+
+
+def write(models):
+    """grass planted at points -> level.details (version 3) bytes and a report. models: [{"pos" (n, 3) X-Ray points
+    on the ground, "dm": dm_bytes(...), "shrink": 1.0 or less for clumps the engine plants as one}], at most 63
+    (the most planted first). Each 2 x 2 m slot keeps the 4 models with the most points there; the density of a
+    model is its points over what the engine would plant there (CANDIDATES), the same at the slot's 4 corners."""
+    models = [m for m in models if len(m["pos"])][:63]
+    if not models:
+        return None, {"models": 0}
+    allP = np.concatenate([m["pos"] for m in models])
+    lo = np.floor(allP[:, [0, 2]].min(0) / SLOT).astype(int) - 1
+    hi = np.floor(allP[:, [0, 2]].max(0) / SLOT).astype(int) + 2
+    sx, sz = int(hi[0] - lo[0]), int(hi[1] - lo[1])
+    ox, oz = int(-lo[0]), int(-lo[1])
+    n = sx * sz
+    count = np.zeros((len(models), n), np.int32)
+    ylo = np.full(n, np.inf)
+    yhi = np.full(n, -np.inf)
+    for k, m in enumerate(models):
+        ix = np.floor(m["pos"][:, 0] / SLOT).astype(int) + ox
+        iz = np.floor(m["pos"][:, 2] / SLOT).astype(int) + oz
+        s_ = iz * sx + ix
+        np.add.at(count[k], s_, 1)
+        np.minimum.at(ylo, s_, m["pos"][:, 1])
+        np.maximum.at(yhi, s_, m["pos"][:, 1])
+    shrink = np.array([m.get("shrink", 1.0) for m in models])
+    slots = np.zeros((n, 4), np.uint32)
+    pal = np.zeros((n, 4), np.uint32)
+    has = np.isfinite(ylo)
+    base = np.clip(np.floor((np.where(has, ylo, 0) - 0.5 + 200) / 0.2), 0, 4095).astype(np.uint32)
+    hgt = np.clip(np.ceil((np.where(has, yhi, 0) + 0.5 - (base * 0.2 - 200)) / 0.1), 0, 255).astype(np.uint32)
+    # the engine plants at most one model at a point: a point gets one when some model's density there is over the
+    # point's dither threshold, then a random one of those models. So the slot's cover is the biggest density, and
+    # a model's share with densities d1 >= .. >= d4 is sum over j >= k of (d_j - d_j+1) / j. Densities are solved
+    # from the wanted shares (s1 >= .. >= s4: d4 = 4 s4, d3 = d4 + 3 (s3 - s4), ...); the cover of the models left
+    # out of a slot (over 4) goes to the 4 kept.
+    want = count / (CANDIDATES * shrink[:, None] ** 2)    # (models, n): cover of each model, points per point
+    order = np.argsort(-want, axis=0, kind="stable")[:4]   # (4, n): the most planted models of each slot
+    k4 = min(4, len(models))
+    cols = np.arange(n)
+    s = np.stack([want[order[j], cols] for j in range(k4)])            # (k4, n), descending
+    kept, total = s.sum(0), want.sum(0)
+    s = s * np.where(kept > 0, np.minimum(total, 1.0) / np.maximum(kept, 1e-9), 0)   # the whole cover, at most 1
+    d = np.zeros_like(s)
+    for j in range(k4 - 1, -1, -1):
+        d[j] = (d[j + 1] if j + 1 < k4 else 0) + (j + 1) * (s[j] - (s[j + 1] if j + 1 < k4 else 0))
+    ids = np.full((n, 4), 63, np.uint32)
+    for j in range(k4):
+        k = order[j]
+        c = count[k, cols]
+        ok = c > 0
+        ids[ok, j] = k[ok]
+        nib = np.clip(np.rint(d[j] * 15), 0, 15).astype(np.uint32)
+        nib[ok & (nib == 0)] = 1
+        nib[~ok] = 0
+        pal[:, j] = nib * 0x1111                           # the same density at the 4 corners
+    slots[:, 0] = base | (hgt << 12) | (ids[:, 0] << 20) | (ids[:, 1] << 26)
+    slots[:, 1] = ids[:, 2] | (ids[:, 3] << 6) | (7 << 12) | (8 << 16)      # c_dir 7, c_hemi 8 (SoC's usual)
+    slots[:, 2] = pal[:, 0] | (pal[:, 1] << 16)
+    slots[:, 3] = pal[:, 2] | (pal[:, 3] << 16)
+    slots[~has, 0] = (slots[~has, 0] & 0xFFFFF) | (63 << 20) | (63 << 26)
+    slots[~has, 1] = (63 | (63 << 6) | (7 << 12) | (8 << 16))
+    slots[~has, 2:] = 0
+    head = struct.pack("<2I2i2I", 3, len(models), ox, oz, sx, sz)
+    dms = b"".join(_wchunk(k, m["dm"]) for k, m in enumerate(models))
+    data = _wchunk(0, head) + _wchunk(1, dms) + _wchunk(2, slots.astype("<u4").tobytes())
+    return data, {"models": len(models), "slots": int(has.sum()), "grid": f"{sx}x{sz}",
+                  "instances": int(sum(len(m["pos"]) for m in models))}
+
+
+def textures_of(data):
+    """the textures of a level.details' models"""
+    try:
+        ch = _chunks(data)
+        out = []
+        for _k, blk in sorted(_chunks(ch.get(1, b"")).items()):
+            m = parse_dm(blk)
+            if m and m.get("texture"):
+                out.append(m["texture"])
+        return out
+    except (ValueError, KeyError, IndexError, struct.error):
+        return []
+
+
+def unbump_lines(text, textures):
+    """textures.ltx with the [specification] bumps of detail textures turned off: SoC's R2 has no shader for
+    bumped detail objects (deffer_detail_w_bump.vs - the game stops while loading the level). -> text or None"""
+    want = {t.lower().replace("/", "\\") for t in textures}
+    out, sec, changed = [], "", False
+    for line in text.splitlines():
+        st = line.strip()
+        if st.startswith("["):
+            sec = st.lower()
+        elif sec == "[specification]" and "=" in st:
+            k, v = st.split("=", 1)
+            if k.strip().lower() in want and "bump_mode[use:" in v:
+                v = re.sub(r"bump_mode\[use:[^\]]*\]", "bump_mode[none]", v)
+                line = f"\t{k.strip():<40} = {v.strip()}"
+                changed = True
+        out.append(line)
+    return "\r\n".join(out) + "\r\n" if changed else None
+
+
+DETAIL_NAME_MAX = 48     # SoC cut a longer detail texture name (112 letters -> "...\\m_sm_g_0") and stopped: no texture
+
+
+def short_textures(data, maxlen=DETAIL_NAME_MAX):
+    """level.details with its models' long texture names made short -> (bytes, {new name: old name}) or (data, {})"""
+    import zlib
+    ch = []
+    p = 0
+    while p + 8 <= len(data):
+        cid, size = struct.unpack_from("<II", data, p)
+        ch.append([cid, data[p + 8:p + 8 + size]])
+        p += 8 + size
+    ren = {}
+    for c in ch:
+        if c[0] & 0x7FFFFFFF != 1:
+            continue
+        out, q = b"", 0
+        u = c[1]
+        while q + 8 <= len(u):
+            k, size = struct.unpack_from("<II", u, q)
+            blk = u[q + 8:q + 8 + size]
+            q += 8 + size
+            e1 = blk.index(b"\0")
+            e2 = blk.index(b"\0", e1 + 1)
+            tex = blk[e1 + 1:e2].decode("cp1251", "replace")
+            if len(tex) > maxlen:
+                stem = tex.replace("/", "\\").rsplit("\\", 1)[-1]
+                head = tex[:tex.find("\\") + 1] if "\\" in tex else ""
+                new = f"{head}details\\{stem[:24].rstrip('_')}_{zlib.crc32(tex.lower().encode()) & 0xFFFFFF:06x}"
+                ren[new] = tex
+                blk = blk[:e1 + 1] + new.encode("cp1251") + blk[e2:]
+            out += struct.pack("<II", k, len(blk)) + blk
+        c[1] = out
+    if not ren:
+        return data, {}
+    return b"".join(struct.pack("<II", cid, len(b)) + b for cid, b in ch), ren

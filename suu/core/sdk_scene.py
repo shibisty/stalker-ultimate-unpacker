@@ -32,7 +32,7 @@ def object_meshes(ob):
             pts = faces[sel].reshape(-1)[first]
             pos0 = np.asarray(mesh["pos"], np.float32)[pts]
             uv = uvc[sel].reshape(-1, 2)[first]
-            idx = inv.reshape(-1, 3).astype(np.int64)
+            idx = inv.reshape(-1, 3).astype(np.int32)
             tri = pos0[idx]
             nf = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
             nor0 = np.zeros_like(pos0)
@@ -52,7 +52,7 @@ def _add_parts(groups, I, k, meshes, M):
     for m in meshes:
         pos0 = np.asarray(m["pos"], np.float32)
         nor0 = np.asarray(m["nor"], np.float32)
-        idx = np.asarray(m["idx"], np.int64).reshape(-1, 3)
+        idx = np.asarray(m["idx"]).reshape(-1, 3)
         key = (m.get("texture", "") or "", m.get("shader", "") or "default")
         gr = groups.setdefault(key, {"pos": [], "nor": [], "uv": [], "idx": [], "inst": [], "n": 0})
         n0 = gr["n"]
@@ -255,11 +255,15 @@ def load(read_raw, level_rel, progress=None, spawn_model=None):
             add_portal(instances, groups, V, o.get("sector_front", ""), o.get("sector_back", ""), o.get("name", sect), sect)
             markers["portal"] = markers.get("portal", 0) + 1
     meshes, mesh_of = [], {}
-    for key, gr in groups.items():
+    for key in list(groups):
+        gr = groups.pop(key)          # the pieces go as soon as they are joined: big scenes need the memory
         mesh_of[key] = len(meshes)
-        meshes.append({"pos": np.concatenate(gr["pos"]).astype(np.float32), "nor": np.concatenate(gr["nor"]).astype(np.float32),
-                       "uv": np.concatenate(gr["uv"]).astype(np.float32), "idx": np.concatenate(gr["idx"]),
-                       "inst": np.concatenate(gr["inst"]), "texture": key[0], "shader": key[1]})
+        m = {"texture": key[0], "shader": key[1]}
+        for k_, dt in (("pos", np.float32), ("nor", np.float32), ("uv", np.float32), ("inst", np.int32)):
+            m[k_] = np.concatenate(gr.pop(k_)).astype(dt, copy=False)
+        big = gr["n"] >= 2 ** 31
+        m["idx"] = np.concatenate([np.asarray(x, np.int64 if big else np.int32) for x in gr.pop("idx")])
+        meshes.append(m)
     for I in instances:
         I["parts"] = [dict(p, mesh=mesh_of[p["shader"]]) for p in I["parts"]]
     return {"meshes": meshes, "instances": instances, "objects": len(objs), "missing": sorted(missing),

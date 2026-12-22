@@ -1,5 +1,5 @@
 # Copy this file to .github/workflows/build.yml to switch it on.
-# Windows, Linux and macOS builds on every push and pull request; packages are attached as artifacts.
+# Windows (x64 and ARM64), Linux and macOS builds on every push and pull request; packages are attached as artifacts.
 # The Microsoft Store package (MSIX) is built locally with scripts/build-store.ps1: it needs the
 # publisher identity from Partner Center (packaging/msix/store.config.json).
 name: build
@@ -32,6 +32,29 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: StalkerUltimateUnpacker-windows
+          path: dist/*.zip
+          if-no-files-found: error
+
+  windows-arm64:
+    # Windows on ARM (Snapdragon X and the like): a native ARM64 build - PyQt6, numpy and PyInstaller have
+    # win_arm64 wheels; lzallright has none (LZO falls back to Python); the Rust helpers are built for ARM64
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: arm64
+      - uses: dtolnay/rust-toolchain@stable
+        continue-on-error: true   # without Rust the program uses its Python helpers
+      - name: Build
+        shell: pwsh
+        run: ./scripts/build-windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StalkerUltimateUnpacker-windows-arm64
           path: dist/*.zip
           if-no-files-found: error
 

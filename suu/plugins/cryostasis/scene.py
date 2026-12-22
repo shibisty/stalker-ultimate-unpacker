@@ -116,83 +116,13 @@ def view_level(g, name, progress=None):
 
 
 # ------------------------------------------------------------------------------------------------ SDK scene
-class _Textures:
-    """the textures a scene uses, into gamedata/textures/cryostasis/...; a texture with a normal map gets an X-Ray
-    bump pair (<name>_bump, <name>_bump#) and a line in textures.ltx [specification], as the game's own have"""
-    def __init__(self, g, out_gamedata):
-        self.g, self.out, self.uses, self.done, self.missing = g, out_gamedata, set(), {}, set()
-        self.normals = {}
-        self.bumps = 0
-
-    def use(self, t, mat=None):
-        if t:
-            self.uses.add(t)
-            if mat is not None and mat.get("normal") and t not in self.normals:
-                self.normals[t] = (mat["normal"], mat.get("specular") or "")
-
-    def _path(self, t, suffix=""):
-        return os.path.join(self.out, "textures", "cryostasis", *t.split("/")) + suffix + ".dds"
-
-    def write(self, game_read=None):
-        from . import images
-        for t in sorted(self.uses):
-            data = self.g.texture_dds(t)
-            self.done[t] = data is not None
-            if data is None:
-                self.missing.add(t)
-                data = placeholder_dds()
-            p = self._path(t)
-            os.makedirs(os.path.dirname(p), exist_ok=True)
-            with open(p, "wb") as f:
-                f.write(data)
-        lines = {}
-        for t, (nrm, spec) in sorted(self.normals.items()):
-            if not self.done.get(t):
-                continue
-            pb, px = self._path(t, "_bump"), self._path(t, "_bump#")
-            if not (os.path.isfile(pb) and os.path.isfile(px)):       # textures shared by levels: made once
-                n = self.g.image(nrm)
-                if n is None:
-                    continue
-                try:
-                    b, e = images.bump(n, self.g.image(spec) if spec else None)
-                except (ValueError, IndexError):
-                    continue
-                with open(pb, "wb") as f:
-                    f.write(b)
-                with open(px, "wb") as f:
-                    f.write(e)
-            lines[G.tex_name(t)] = None
-        self.bumps = len(lines)
-        if lines and game_read is not None:
-            text = (game_read("textures/textures.ltx") or b"").decode("cp1251", "replace")
-            mats = re.findall(r"bump_mode\[use:[^\]]*\],\s*material\[([0-9.]+)\]", text)
-            mat = max(set(mats), key=mats.count) if mats else "0.50"        # the game's usual one
-            lines = {k: f"bump_mode[use:{k}_bump], material[{mat}]" for k in lines}
-            new = spec_lines(text, lines)
-            p = os.path.join(self.out, "textures", "textures.ltx")
-            with open(p, "wb") as f:
-                f.write(new.encode("cp1251", "replace"))
+def _Textures(g, out_gamedata):
+    """the scene's textures (core.transfer.textures.TextureSink) into gamedata/textures/cryostasis/..."""
+    from ...core.transfer.textures import TextureSink
+    return TextureSink(out_gamedata, "cryostasis", g.texture_dds, g.image, G.tex_name)
 
 
-def spec_lines(text, lines):
-    """textures.ltx with lines {texture: value} put into [specification] (earlier ones of ours replaced)"""
-    out, in_spec, done = [], False, False
-    for ln in text.splitlines():
-        st = ln.strip()
-        if st.startswith("["):
-            if in_spec and not done:
-                out += [f"\t{k:<40} = {v}" for k, v in lines.items()]
-                done = True
-            in_spec = st.lower() == "[specification]"
-        elif in_spec and st.split("=", 1)[0].strip().lower() in {k.lower() for k in lines}:
-            continue
-        out.append(ln)
-    if not done:
-        if not in_spec:
-            out.append("[specification]")
-        out += [f"\t{k:<40} = {v}" for k, v in lines.items()]
-    return "\r\n".join(out) + "\r\n"
+from ...core.transfer.textures import spec_lines  # noqa: E402,F401
 
 
 def convert(g, level_name, name, out_raw, out_gamedata, game_read, progress=None, target="soc"):

@@ -71,10 +71,11 @@ def charts(P, F):
 def project(C):
     """Corners of a chart's faces (f, 3, 3) -> 2D coordinates in metres (f, 3, 2) on the plane of its mean normal."""
     fn, area = face_normals(C)
+    fn, area = np.nan_to_num(fn), np.nan_to_num(area)      # degenerate faces (zero area) have no normal
     n = (fn * area[:, None]).sum(0)
     if np.linalg.norm(n) < 1e-12:
-        n = fn[0] if len(fn) else np.array([0.0, 1.0, 0.0])
-    n /= max(np.linalg.norm(n), 1e-12)
+        n = fn[0] if len(fn) and np.linalg.norm(fn[0]) > 1e-12 else np.array([0.0, 1.0, 0.0])
+    n = n / max(np.linalg.norm(n), 1e-12)
     a = np.array([1.0, 0.0, 0.0]) if abs(n[0]) < 0.9 else np.array([0.0, 0.0, 1.0])
     u = np.cross(n, a)
     u /= np.linalg.norm(u)
@@ -337,6 +338,32 @@ def dds_bgra(rgba):
     caps = struct.pack("<IIII4x", 0x1000, 0, 0, 0)
     bgra = rgba[..., [2, 1, 0, 3]]
     return head + pf + caps + np.ascontiguousarray(bgra).tobytes()
+
+
+def bake_implicit(size, uv, C, Nc, light):
+    """xrLC's implicit lighting (terrain): the faces' texture uv (f, 3, 2) in 0..1 over a size x size map, a point per
+    texel centre lit (off the face along its normal) -> (lm RGBA: lamps rgb + sun, hemi (size, size) u8); texels no
+    face covers take their neighbours' (ApplyBorders)"""
+    tx = np.asarray(uv, np.float64) * size
+    x, y, p, n, fn = raster(tx, np.asarray(C, np.float64), np.asarray(Nc, np.float64))
+    img = np.zeros((size, size, 5), np.float32)
+    mask = np.zeros((size, size), bool)
+    ok = (x >= 0) & (x < size) & (y >= 0) & (y < size)
+    x, y, p, n, fn = x[ok], y[ok], p[ok], n[ok], fn[ok]
+    if len(x):
+        fn = fn * np.where((fn * n).sum(1, keepdims=True) < 0, -1.0, 1.0)
+        _k, first = np.unique(y * size + x, return_index=True)
+        r_ = light(p[first] + fn[first] * 0.01, n[first], None)
+        img[y[first], x[first], 0] = r_[0]
+        img[y[first], x[first], 1] = r_[1]
+        if len(r_) > 2 and r_[2] is not None:
+            img[y[first], x[first], 2:5] = r_[2]
+        mask[y[first], x[first]] = True
+    img, _m = dilate(img, mask, 4)
+    hemi = np.clip(img[..., 0] * 255 + 0.5, 0, 255).astype(np.uint8)
+    sun = np.clip(img[..., 1] * 255 + 0.5, 0, 255).astype(np.uint8)
+    rgb = np.clip(img[..., 2:5] * 255 + 0.5, 0, 255).astype(np.uint8)
+    return np.concatenate([rgb, sun[..., None]], -1), hemi
 
 
 def bake(atlas, items, light, progress=None, jitter=None):

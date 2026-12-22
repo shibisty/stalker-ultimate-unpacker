@@ -61,6 +61,7 @@ suu/core/native/*.obj
 suu/core/native/*.lib
 suu/core/native/*.exp
 suu/core/native/*.pyd
+suu/core/native/.build_failed
 native_rs/target/
 
 # профиль пользователя и сейвы (suu/core/workspace.py)

@@ -29,6 +29,7 @@ class CryostasisPlugin(GamePlugin):
     locales = LOCALES
     level_prefix = "cryo_"
     editor_keys = "cr"
+    model_exts = (".cmf",)
 
     @staticmethod
     def _data(vfs):

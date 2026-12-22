@@ -20,6 +20,15 @@ CELL_MIN, CELLS_MAX = 32.0, 32
 NO_INST, GRASS = -1, -2
 
 
+def kind_of(m, tag):
+    """0 opaque, 1 alpha-tested, 2 blended: a mesh's own "kind" (a plugin that knows the material's blend mode),
+    else guessed from its shader and texture names"""
+    k = m.get("kind")
+    if k is not None:
+        return int(k)
+    return 2 if BLEND_RE.search(tag) else 1 if AREF_RE.search(tag) else 0
+
+
 def _fix(t):
     return (t or "").replace("\\", "/").lower()
 
@@ -50,7 +59,7 @@ def build(meshes, instances=None):
         if HIDE_RE.search(m.get("texture", "")) or HIDE_RE.search(m.get("shader", "")):
             continue
         tag = m.get("shader", "") + " " + m.get("texture", "")
-        kind = 2 if BLEND_RE.search(tag) else 1 if AREF_RE.search(tag) else 0
+        kind = kind_of(m, tag)
         items.append((kind, _fix(m.get("texture")), k, m))
     items.sort(key=lambda x: (x[0], x[1]))   # opaque, alpha-tested, blended; same textures together
     if not items:

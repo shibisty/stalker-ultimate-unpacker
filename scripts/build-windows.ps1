@@ -5,7 +5,8 @@
 .DESCRIPTION
   1. Creates .venv-build and installs requirements-build.txt (PyQt6, PyInstaller...).
   2. PyInstaller: dist\StalkerUltimateUnpacker\StalkerUltimateUnpacker.exe (no Python needed to run it).
-  3. dist\StalkerUltimateUnpacker-<version>-win64.zip
+  3. dist\StalkerUltimateUnpacker-<version>-win64.zip (x64) or -win-arm64.zip (ARM64: run it on an ARM64 Windows
+     with an ARM64 Python; the package follows the Python's architecture)
 
 .EXAMPLE
   .\scripts\build-windows.ps1
@@ -65,7 +66,9 @@ Copy-Item (Join-Path $root "README.md"), (Join-Path $root "README.ru.md") $app -
 
 if (-not $NoZip) {
     Step "Zip"
-    $zip = Join-Path $out "$name-$version-win64.zip"
+    $pyArch = if ($py) { & $py -c "import platform; print(platform.machine())" } else { $env:PROCESSOR_ARCHITECTURE }
+    $suffix = if ("$pyArch".Trim() -match "ARM64|aarch64") { "win-arm64" } else { "win64" }
+    $zip = Join-Path $out "$name-$version-$suffix.zip"
     if (Test-Path $zip) { Remove-Item $zip -Force }
     Compress-Archive -Path $app -DestinationPath $zip
     Write-Host "Package: $zip"

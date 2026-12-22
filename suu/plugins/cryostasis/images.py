@@ -91,41 +91,4 @@ def dds(img):
     return hdr + pf + caps + body
 
 
-BUMP_MAX = 1024              # bumps larger than this are halved down to it
-GLOSS = 24                   # X-Ray's gloss (bump red) where the game has no specular map (SoC's own: 20-50)
-
-
-def _fit(img, size):
-    while max(img.shape[:2]) > size:
-        a = img.astype(np.uint16)
-        a = (a[0::2, 0::2] + a[1::2, 0::2] + a[0::2, 1::2] + a[1::2, 1::2]) // 4 if min(a.shape[:2]) > 1 else a[::2, ::2]
-        img = a.astype(np.uint8)
-    return img
-
-
-def bump(normal, specular=None):
-    """the game's normal map (RGB = x y z, A = height) and specular map -> X-Ray's (bump, bump#) DDS:
-    bump = gloss, z, y, x (R2 reads normal = bump.wzy, gloss = bump.x), bump# = the DXT error of x y z (+0.5) and
-    the height (R2: Ne = bump.wzy + bump#.xyz - 1)"""
-    from ...core import dds as dds_mod, dxt
-    n = _fit(np.ascontiguousarray(normal, np.uint8), BUMP_MAX)
-    h, w = n.shape[:2]
-    if specular is not None:
-        s = np.asarray(specular, np.float32)
-        yi = (np.arange(h) * s.shape[0] // h)
-        xi = (np.arange(w) * s.shape[1] // w)
-        lum = s[yi][:, xi, :3].mean(-1)
-        gloss = np.clip(lum * 0.3, 4, 255).astype(np.uint8)
-    else:
-        gloss = np.full((h, w), GLOSS, np.uint8)
-    b = np.stack([gloss, n[..., 2], n[..., 1], n[..., 0]], -1)
-    data = dxt.dds_dxt5(b)
-    _w, _h, px, _i = dds_mod.decode(data)
-    dec = np.frombuffer(px, np.uint8).reshape(h, w, 4).astype(np.int16)
-    err = b.astype(np.int16) - dec
-    e = np.empty((h, w, 4), np.uint8)
-    e[..., 0] = np.clip(128 + err[..., 3], 0, 255)          # x (bump.w)
-    e[..., 1] = np.clip(128 + err[..., 2], 0, 255)          # y (bump.z)
-    e[..., 2] = np.clip(128 + err[..., 1], 0, 255)          # z (bump.y)
-    e[..., 3] = n[..., 3]                                   # height
-    return data, dxt.dds_dxt5(e)
+from ...core.transfer.textures import BUMP_MAX, GLOSS, bump  # noqa: E402,F401 - moved to the shared toolkit

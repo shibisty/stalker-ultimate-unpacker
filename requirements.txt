@@ -1,6 +1,8 @@
 PyQt6>=6.6
 PyQt6-QScintilla>=2.14
 numpy>=1.24
-lzallright>=0.2.4
+lzallright>=0.2.4; platform_machine != "ARM64"   # no Windows ARM64 wheel: suu/core/lzo.py falls back to Python
 py7zr>=0.20
 rarfile>=4.1
+lz4>=4.0            # CS2 (Source 2): LZ4 blocks of textures and KV3 (a Python fallback exists)
+zstandard>=0.21     # CS2 (Source 2): Zstandard KV3 and vertex buffers

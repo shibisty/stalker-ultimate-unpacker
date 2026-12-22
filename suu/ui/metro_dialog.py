@@ -11,7 +11,7 @@ from .i18n import tr
 class MetroToXRayDialog(QDialog):
     TARGETS = ("", "soc", "cs", "cop")
 
-    def __init__(self, parent, level_name, settings, prefix="", keys="mx", quality=True):
+    def __init__(self, parent, level_name, settings, prefix="", keys="mx", quality=True, extra=()):
         """level_name: the level's default name in S.T.A.L.K.E.R. (prefix before it); keys: the locale keys of the
         title and the text (<keys>.title, <keys>.info - the plugin's editor_keys)"""
         super().__init__(parent)
@@ -42,6 +42,17 @@ class MetroToXRayDialog(QDialog):
             form.addRow(tr("mx.quality"), self.quality)
         else:
             self.quality.hide()
+        self.extra = {}               # a plugin's own choices (GamePlugin.editor_options)
+        for o in extra or ():
+            cb = QComboBox()
+            for v, lab in o["choices"]:
+                cb.addItem(tr(lab) if "." in str(lab) else str(lab), v)
+            saved = settings.value("editor_opt_" + o["key"], None)
+            want = o.get("default") if saved is None else saved
+            i = next((k for k in range(cb.count()) if str(cb.itemData(k)) == str(want)), 0)
+            cb.setCurrentIndex(i)
+            form.addRow(tr(o["label"]), cb)
+            self.extra[o["key"]] = cb
         lay.addLayout(form)
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         bb.accepted.connect(self._ok)
@@ -63,8 +74,11 @@ class MetroToXRayDialog(QDialog):
             self.folder.setFocus()
             return
         self.settings.setValue("metro_target_dir", f)
+        for k, cb in self.extra.items():
+            self.settings.setValue("editor_opt_" + k, str(cb.currentData()))
         self.accept()
 
     def values(self):
         return {"folder": self.folder.text().strip(), "target": self.target.currentData() or None,
-                "name": self.name.text().strip(), "release": bool(self.quality.currentData())}
+                "name": self.name.text().strip(), "release": bool(self.quality.currentData()),
+                "options": {k: cb.currentData() for k, cb in self.extra.items()}}

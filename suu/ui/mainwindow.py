@@ -896,6 +896,7 @@ class MainWindow(PlacingMixin, QMainWindow):
     def _preview(self, node):
         """Show a file: the properties at once, the content after a background load (reading from an archive,
         unpacking, parsing a model or a level) - the window stays responsive, a progress bar shows the stages."""
+        prev = self._cur.path if getattr(self, "_cur", None) is not None else None
         self._remember_view()
         self._view_node = None
         if self.save_source is not None and node is not None and not node.is_dir:
@@ -909,7 +910,10 @@ class MainWindow(PlacingMixin, QMainWindow):
         if self.outliner is not None:
             self._scene_shown(False)
         self._set_place_ctx(None)
-        if self.v_gl and self.views.currentWidget() is self.v_gl:
+        self._gl_was = bool(self.v_gl and self.views.currentWidget() is self.v_gl)
+        if self._gl_was and getattr(self.v_gl, "_scene", None) is not None and prev:
+            self._gl_last = prev                 # the scene shown: a failed open can bring it back
+        if self._gl_was:
             self.v_gl.clear()   # free the buffers of the previous model or level
         self._update_title(node)
         rows = [(tr("prop.path"), node.path)]
@@ -1085,6 +1089,9 @@ class MainWindow(PlacingMixin, QMainWindow):
                 img, info = ImageView.decode(img_, node.name.rsplit(".", 1)[0] + ".dds")
                 return {"kind": "image", "img": img, "info": info}
         kind = kind_of(node.name, data[:4096])
+        low_ = node.name.lower()
+        if kind != "model" and any(low_.endswith(x) for p_ in plugin_api.plugins() for x in p_.model_exts):
+            kind = "model"                           # another game's model format (a plugin's)
         if kind == "image":
             try:
                 img, info = ImageView.decode(data, node.name)
@@ -2529,13 +2536,20 @@ class MainWindow(PlacingMixin, QMainWindow):
             if box.clickedButton() is not b_new:
                 return
         dlg = MetroToXRayDialog(self, pl.level_name(handle), self.settings, prefix="", keys=pl.editor_keys,
-                                quality=False)
+                                quality=False, extra=pl.editor_options)
         if not dlg.exec():
             return
         o = dlg.values()
         source = {"folder": self.vfs.source, "path": node.path}
         vfs = self.vfs
-        job = lambda prog: pl.to_sdk(handle, node, vfs, o["name"], o["folder"], o["target"], prog, source)  # noqa: E731
+        if pl.editor_options:
+            opts = dict(o.get("options") or {})
+            cam = self.v_gl.cams[0] if self.v_gl.mode == "fly" else None     # where the view stands (a world)
+            opts["center"] = (cam.eye.x(), cam.eye.y(), -cam.eye.z()) if cam is not None else None
+            job = lambda prog: pl.to_sdk(handle, node, vfs, o["name"], o["folder"], o["target"], prog, source,  # noqa: E731
+                                         options=opts)
+        else:
+            job = lambda prog: pl.to_sdk(handle, node, vfs, o["name"], o["folder"], o["target"], prog, source)  # noqa: E731
         key = self._foreign_key(node)
 
         def done(r):
@@ -2543,6 +2557,9 @@ class MainWindow(PlacingMixin, QMainWindow):
             sc = r["scene"]
             self.statusBar().showMessage(tr("fx.made", name=o["name"], obj=sc.get("static_objects", 0),
                                             mu=sc.get("mu_placed", 0), tex=sc.get("textures", 0)), 20000)
+            if sc.get("warning"):          # a plugin's word on the scene (too heavy, …)
+                self._log_status(sc["warning"])
+                QMessageBox.warning(self, tr("fx.making"), sc["warning"])
             self._save_view_of(node)
             self._open_in(o["folder"], r["level"])
         self._run_progress(tr("fx.making"), job, done)
@@ -2760,14 +2777,32 @@ class MainWindow(PlacingMixin, QMainWindow):
         rows = list(self._base_rows)
         if err is not None:
             if not isinstance(err, _Cancelled):
-                self._msg(tr("view.error", e=err))
+                self._load_failed(tr("view.error", e=err))
             return
         try:
             rows += self._show_result(node, res)
             self._cache_put(node, res)
         except Exception as e:  # noqa: BLE001
-            self._msg(tr("view.error", e=e))
+            self._load_failed(tr("view.error", e=e))
         self._set_props(rows)
+
+    def _load_failed(self, text):
+        """A file that would not open: when the 3D view was showing, it stays (with its buttons; the old scene was
+        freed for the new one) and the message goes over it with a way back to the scene shown before - a click
+        on it; otherwise the message page. Into the log either way."""
+        self._log_status(text)
+        gl = self.v_gl
+        if gl is not None and gl.ok and getattr(self, "_gl_was", False):
+            self.views.setCurrentWidget(gl)
+            back = getattr(self, "_gl_last", None)
+            cur = self._cur.path if self._cur is not None else None
+            if back and back != cur:
+                gl.show_note(text + "\n" + tr("view.back", name=back.rsplit("/", 1)[-1]), 60000)
+                gl.hint.mousePressEvent = lambda _e, p=back: (gl.hint.hide(), self._reveal(p))
+            else:
+                gl.show_note(text, 60000)
+            return
+        self._msg(text)
 
     # ---- the preview cache: a file read once is shown again without reading it, until it changes
     CACHE_KINDS = ("text", "image", "hex", "audio", "model", "particles", "dds", "unknown")
@@ -3058,6 +3093,8 @@ class MainWindow(PlacingMixin, QMainWindow):
         self._level_ctx = {"node": res["node"], "spawn": (r.get("spawn") or {}).get("path"), "sun": r.get("sun")}
         self._level_edit = None
         self.v_gl.set_prepared(r["prep"], res["res"], "fly")
+        if r.get("stream") is not None:          # a world loaded around the camera (S.T.A.L.K.E.R. 2)
+            self.v_gl.set_stream(r["stream"])
         self._show_3d()
         self._show_outliner(r.get("instances") or [])
         rows = [(tr("prop.format"), tr("prop.level", v=r["version"])), (tr("prop.visuals"), r["visuals"]), (tr("prop.shown"), r["shown"])]

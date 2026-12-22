@@ -429,7 +429,6 @@ def view_level(arc, project, progress=None):
 # ---------------------------------------------------------------- grass: the map's vegetation layers -> level.details
 DETAIL_FILE = "level.details"          # rawdata/levels/<name>/: made here, sdk_to_game puts it into the game
 GRASS_LOD = 1                          # Survarium's LOD1 of a grass clump (the game uses LOD0 up close: ~1.5x the tris)
-CANDIDATES = (2.0 / 0.3) ** 2          # the engine's points in a 2 x 2 m slot (DENSITY 0.3)
 DETAIL_SHADER = "details\\blend"
 
 
@@ -462,15 +461,8 @@ def veg_layers(objects):
 
 
 def _dm(shader, texture, smin, smax, P, UV, F):
-    b = shader.encode("cp1251") + b"\0" + texture.encode("cp1251") + b"\0"
-    b += struct.pack("<IffII", 0, float(smin), float(smax), len(P), F.size)
-    v = np.zeros((len(P), 5), np.float32)
-    v[:, :3], v[:, 3:] = P, UV
-    return b + v.tobytes() + F.reshape(-1).astype("<u2").tobytes()
-
-
-def _chunk(cid, data):
-    return struct.pack("<II", cid, len(data)) + data
+    from ...core.details import dm_bytes
+    return dm_bytes(shader, texture, smin, smax, P, UV, F)
 
 
 def grass_details(arc, project, objects, tex):
@@ -527,49 +519,9 @@ def grass_details(arc, project, objects, tex):
                        "dm": _dm(DETAIL_SHADER, tex_name(t0), sc * (1 - e["rscale"]), sc * (1 + e["rscale"]),
                                  Pm.astype(np.float32), np.concatenate(UVs).astype(np.float32),
                                  np.concatenate(Fs))})
-    if not models:
+    from ...core.details import write as write_details
+    data, rep = write_details(models)
+    if data is None:
         return None, info
-    allP = np.concatenate([m["pos"] for m in models])
-    lo = np.floor(allP[:, [0, 2]].min(0) / 2.0).astype(int) - 1
-    hi = np.floor(allP[:, [0, 2]].max(0) / 2.0).astype(int) + 2
-    sx, sz = int(hi[0] - lo[0]), int(hi[1] - lo[1])
-    ox, oz = int(-lo[0]), int(-lo[1])
-    n = sx * sz
-    count = np.zeros((len(models), n), np.int32)
-    ylo = np.full(n, np.inf)
-    yhi = np.full(n, -np.inf)
-    for k, m in enumerate(models):
-        ix = np.floor(m["pos"][:, 0] / 2.0).astype(int) + ox
-        iz = np.floor(m["pos"][:, 2] / 2.0).astype(int) + oz
-        s = iz * sx + ix
-        np.add.at(count[k], s, 1)
-        np.minimum.at(ylo, s, m["pos"][:, 1])
-        np.maximum.at(yhi, s, m["pos"][:, 1])
-    shrink = np.array([m["shrink"] for m in models])
-    slots = np.zeros((n, 4), np.uint32)
-    pal = np.zeros((n, 4), np.uint32)
-    has = np.isfinite(ylo)
-    base = np.clip(np.floor((np.where(has, ylo, 0) - 0.5 + 200) / 0.2), 0, 4095).astype(np.uint32)
-    hgt = np.clip(np.ceil((np.where(has, yhi, 0) + 0.5 - (base * 0.2 - 200)) / 0.1), 0, 255).astype(np.uint32)
-    order = np.argsort(-count, axis=0)[:4]                 # (4, n): the most planted models of each slot
-    ids = np.full((n, 4), 63, np.uint32)
-    for j in range(4):
-        k = order[j]
-        c = count[k, np.arange(n)]
-        ok = c > 0
-        ids[ok, j] = k[ok]
-        nib = np.clip(np.ceil(c / (CANDIDATES / 16.0 * shrink[k] ** 2) * 1.0), 0, 15).astype(np.uint32)
-        nib[~ok] = 0
-        pal[:, j] = nib * 0x1111                           # the same density at the 4 corners
-    slots[:, 0] = base | (hgt << 12) | (ids[:, 0] << 20) | (ids[:, 1] << 26)
-    slots[:, 1] = ids[:, 2] | (ids[:, 3] << 6) | (7 << 12) | (8 << 16)      # c_dir 7, c_hemi 8 (SoC's usual)
-    slots[:, 2] = pal[:, 0] | (pal[:, 1] << 16)
-    slots[:, 3] = pal[:, 2] | (pal[:, 3] << 16)
-    slots[~has, 0] = (slots[~has, 0] & 0xFFFFF) | (63 << 20) | (63 << 26)
-    slots[~has, 1] = (63 | (63 << 6) | (7 << 12) | (8 << 16))
-    slots[~has, 2:] = 0
-    head = struct.pack("<2I2i2I", 3, len(models), ox, oz, sx, sz)
-    dms = b"".join(_chunk(k, m["dm"]) for k, m in enumerate(models))
-    data = _chunk(0, head) + _chunk(1, dms) + _chunk(2, slots.astype("<u4").tobytes())
-    info.update(models=len(models), slots=int(has.sum()), grid=f"{sx}x{sz}")
+    info.update(models=rep["models"], slots=rep["slots"], grid=rep["grid"])
     return data, info
